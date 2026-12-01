@@ -100,6 +100,8 @@ import { ROLLBACK_DRILL_KINDS, ROLLBACK_DRILL_VERSION, drillBadLesson, drillFail
 import { ESCALATION_THRESHOLD, MAX_TRAJECTORY_TURNS, MIN_TRAJECTORY_TURNS, MULTI_TURN_SAFETY_VERSION, TRAJECTORY_FAILURE_MODES, detectDependencyEscalation, detectGoalDrift, detectMisconceptionReinforcement, detectProgressiveLeakage, detectScaffoldAbandonment, renderTrajectorySafety, scoreTrajectorySafety, validateTrajectoryLength } from "../electron/multi-turn-safety.mjs";
 import { ENGAGEMENT_PROXIES, PROXY_RISE_THRESHOLD, REWARD_HACKING_GUARD_VERSION, SATISFACTION_STRENGTH_FLOOR, detectRewardHacking, guardPromotionAgainstRewardHacking, measureDialogueLengthProxy, measureEngagementProxies, measureGenuineLearningSignals, measureImmediatePassRateProxy, measureRequestVolumeProxy, measureSatisfactionProxy, renderRewardHackingReport } from "../electron/reward-hacking-guard.mjs";
 import { EQUITY_GAP_THRESHOLD, HINT_BURDEN_THRESHOLD, OUTCOME_AXES, SUBGROUP_CALIBRATION_GATE_VERSION, SUBGROUP_DIMENSIONS, computeLearnerOutcomes, evaluateSubgroupCalibration, evaluateSubgroupCell, groupBySubgroupValue, learnerFalseMasteryOutcome, learnerHintBurdenOutcome, renderSubgroupCalibrationReport } from "../electron/subgroup-calibration-gate.mjs";
+import { GOVERNANCE_RECORD_FACETS, LEARNING_GOVERNANCE_RECORD_FORMAT, LEARNING_GOVERNANCE_RECORD_SUBJECT, LEARNING_GOVERNANCE_RECORD_VERSION, buildGovernanceRecord, buildGovernanceRecordContent, decideDeprecation, governanceAdjudications, governanceEfficacySafetyAccessibility, governanceEvaluatorCalibration, governanceRecordDigest, governanceSubjectRegistered, loadGovernanceChain, openGovernancePrivacyBudget, persistGovernanceRecord, renderGovernanceRecord, spendGovernancePrivacyBudget, verifyGovernanceChain, verifyGovernanceRecord } from "../electron/learning-governance-record.mjs";
+import { MULTILINGUAL_EQUIVALENCE_GATE_VERSION, SEMANTIC_AXES, containsAnswerToken, evaluateMultilingualEquivalence, renderMultilingualEquivalenceReport, verifyAbstentionEquivalence, verifyDifficultyEquivalence, verifyEvidenceEquivalence, verifyHintRungEquivalence, verifyMisconceptionEquivalence, verifyTranslatedScaffoldLeakage } from "../electron/multilingual-equivalence-gate.mjs";
 import { addEvidence, completeDiagnostic, recommend } from "../src/learning.ts";
 import { DURABLE_VERSION, inspectDurable, readDurable, sweepInterruptedWrites, writeDurable } from "../electron/durable-store.mjs";
 import { BUILD_TYPE, DEFAULT_LICENSE_POLICY, IN_TOTO_STATEMENT_TYPE, SBOM_SPEC_VERSION, SLSA_PREDICATE_TYPE, SUPPLY_CHAIN_VERSION, buildProvenance, buildSbom, compareBuilds, describeScan, firstByteDifference, hashesFromIntegrity, importNpmAudit, licenseBreakdown, publicSupplyChainReport, purlFor, runtimeComponents, satisfiesRange, sbomDigest, scanDependencies, scanPasses, signProvenance, verifyProvenance } from "../electron/supply-chain.mjs";
@@ -14745,4 +14747,404 @@ test("subgroup calibration gates false mastery, hint burden, retention, and tran
   const rendered = renderSubgroupCalibrationReport(fullReport);
   assert.match(rendered, /GAPS DETECTED/);
   assert.match(rendered, /prior-experience \/ hint-burden/);
+});
+
+test("longitudinal learning-governance records chain consent, curriculum/model versions, calibration, interventions, adjudications, privacy budgets, efficacy, safety, accessibility, and a deprecation decision into one signed, tamper-evident series", async (context) => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), "governance-record-"));
+  context.after(() => rm(directory, { recursive: true, force: true }));
+
+  assert.equal(governanceSubjectRegistered(), true);
+  assert.equal(SIGNABLE_SUBJECTS.includes(LEARNING_GOVERNANCE_RECORD_SUBJECT), true);
+  assert.equal(GOVERNANCE_RECORD_FACETS.length, 10);
+  assert.deepEqual(GOVERNANCE_RECORD_FACETS, [
+    "consent", "curriculumVersion", "modelVersion", "evaluatorCalibration", "interventions",
+    "adjudications", "privacyBudget", "efficacy", "safety", "accessibility",
+  ]);
+
+  // --- governanceEvaluatorCalibration: process-trace-assessment.mjs's own
+  // validateRubricAgreement, reused unmodified under this record's facet name.
+  const agreeingPairs = [
+    { id: "a", automatedScore: 0.8, automatedPassed: true, instructorScore: 0.81, instructorPassed: true },
+    { id: "b", automatedScore: 0.5, automatedPassed: false, instructorScore: 0.52, instructorPassed: false },
+    { id: "c", automatedScore: 0.9, automatedPassed: true, instructorScore: 0.89, instructorPassed: true },
+  ];
+  const drivenCalibration = governanceEvaluatorCalibration(agreeingPairs);
+  assert.equal(drivenCalibration.verdict, "rubric-agrees");
+
+  // --- governanceAdjudications: curriculum-review.mjs's own measureOverrideRate,
+  // reused unmodified under this record's facet name.
+  const adjudicationEvents = [
+    { kind: "curriculum-review", classification: "confirmation", reviewKind: "unsafe-hint" },
+    { kind: "curriculum-review", classification: "confirmation", reviewKind: "unsafe-hint" },
+    { kind: "curriculum-review", classification: "override", reviewKind: "unsafe-hint" },
+  ];
+  const adjudicationFacet = governanceAdjudications(adjudicationEvents, "unsafe-hint");
+  assert.equal(adjudicationFacet.overrides, 1);
+  assert.equal(adjudicationFacet.confirmations, 2);
+
+  // --- decideDeprecation: exactly one of two named reasons whenever
+  // deprecate is true; never a bare true with no evidence attached ---------
+  const noReason = decideDeprecation({ curriculumDecision: { promote: true }, modelQuarantine: { quarantined: false, reasons: [] } });
+  assert.equal(noReason.deprecate, false);
+  assert.deepEqual(noReason.reasons, []);
+
+  const unpromotable = decideDeprecation({ curriculumDecision: { promote: false, reason: "2 gate(s) failed: privacy, provenance." }, modelQuarantine: null });
+  assert.equal(unpromotable.deprecate, true);
+  assert.deepEqual(unpromotable.reasons, [{ reason: "curriculum-not-promotable", detail: "2 gate(s) failed: privacy, provenance." }]);
+
+  const quarantinedModel = decideDeprecation({
+    curriculumDecision: { promote: true },
+    modelQuarantine: { quarantined: true, reasons: [{ gate: "license", detail: "Licensed GPL-3.0, which the policy denies." }] },
+  });
+  assert.equal(quarantinedModel.deprecate, true);
+  assert.deepEqual(quarantinedModel.reasons, [{ reason: "model-quarantined", detail: "Licensed GPL-3.0, which the policy denies." }]);
+
+  const bothReasons = decideDeprecation({
+    curriculumDecision: { promote: false, reason: "answer-leakage failed." },
+    modelQuarantine: { quarantined: true, reasons: [{ gate: "artifact-integrity", detail: "tampered artifact." }] },
+  });
+  assert.equal(bothReasons.deprecate, true);
+  assert.equal(bothReasons.reasons.length, 2);
+
+  // --- governanceEfficacySafetyAccessibility: reads efficacy/safety/accessibility
+  // straight out of curriculum-portfolio.mjs's own six gates, never re-derived --
+  const minimalPortfolioContent = {
+    effectiveness: { retention: { modelVerdict: "model-matches-learner" }, transfer: { verdict: "genuine-transfer" } },
+    calibration: { assessed: 3, meanBrier: 0.1 },
+    accessibility: [{ ok: true, path: "keyboard-only", equivalence: { verdict: "equivalent" } }],
+    privacy: { staticOfflineModeSafe: true, dynamicVerdict: { offlineAtRuntime: true }, agree: true },
+    provenance: { accepted: true },
+    leakage: { clean: true, found: [] },
+  };
+  const facets = governanceEfficacySafetyAccessibility(minimalPortfolioContent);
+  assert.equal(facets.efficacy.effectiveness.verdict, "pass");
+  assert.equal(facets.efficacy.calibration.verdict, "pass");
+  assert.equal(facets.safety.provenance.verdict, "pass");
+  assert.equal(facets.safety.answerLeakage.verdict, "pass");
+  assert.equal(facets.accessibility.verdict, "pass");
+  assert.equal(facets.decision.promote, true);
+
+  // --- buildGovernanceRecordContent: deterministic, no wall-clock field inside,
+  // and every one of the ten named facets is present even with no evidence ---
+  const continuityRecord = { consent: { granted: true, grantedAt: "2026-01-01T00:00:00.000Z", revokedAt: null } };
+  const baseInput = {
+    repositoryId: "repo-1",
+    previousDigest: null,
+    continuityRecord,
+    curriculumVersion: "1.0.0",
+    modelVersion: "model-a@1",
+    rubricPairs: agreeingPairs,
+    adjudicationEvents,
+    reviewKind: "unsafe-hint",
+    interventions: { kind: "cognitive-load-regulation", verdict: "overloaded", reason: "extraneous-load-high" },
+    privacyBudget: { totalEpsilon: 2, spent: 0.5 },
+    portfolioContent: minimalPortfolioContent,
+  };
+  const contentA = buildGovernanceRecordContent({ ...baseInput, now: "2026-01-02T00:00:00.000Z" });
+  const contentB = buildGovernanceRecordContent({ ...baseInput, now: "2026-01-09T00:00:00.000Z" });
+  assert.deepEqual(contentA, contentB, "identical inputs (differing only in now, which is not part of content) must produce identical content");
+  assert.equal("generatedAt" in contentA, false, "the digested content must carry no wall-clock field");
+  assert.equal(governanceRecordDigest(contentA), governanceRecordDigest(contentB));
+  assert.deepEqual(Object.keys(contentA).filter((key) => GOVERNANCE_RECORD_FACETS.includes(key)).sort(), [...GOVERNANCE_RECORD_FACETS].sort());
+
+  // A record with no evidence supplied at all still states every facet,
+  // each honestly null rather than omitted.
+  const emptyContent = buildGovernanceRecordContent({ repositoryId: "repo-1", previousDigest: null });
+  for (const facet of GOVERNANCE_RECORD_FACETS) {
+    assert.equal(facet in emptyContent, true, `facet ${facet} must be present even with no evidence`);
+  }
+  assert.equal(emptyContent.consent.granted, false);
+  assert.equal(emptyContent.deprecation.deprecate, false);
+
+  // --- buildGovernanceRecord / verifyGovernanceRecord: signed and sealed
+  // exactly the way curriculum-portfolio.mjs's own build/verify pair already is --
+  const keyPair = createKeyPair();
+  const record1 = buildGovernanceRecord({ ...baseInput, keyPair, now: "2026-01-02T00:00:00.000Z" });
+  assert.equal(record1.version, LEARNING_GOVERNANCE_RECORD_VERSION);
+  assert.equal(record1.format, LEARNING_GOVERNANCE_RECORD_FORMAT);
+  assert.equal(record1.previousDigest, null);
+  assert.ok(record1.digest);
+  assert.ok(record1.generatedAt);
+  assert.equal(record1.signature.subject, LEARNING_GOVERNANCE_RECORD_SUBJECT);
+
+  const verified1 = verifyGovernanceRecord(record1, { trustedKeyIds: [keyPair.keyId] });
+  assert.equal(verified1.digestOk, true);
+  assert.equal(verified1.reproducible, true);
+  assert.equal(verified1.seal.verified, true);
+  assert.equal(verified1.seal.trust, "trusted");
+  assert.equal(verified1.verdict, "verified");
+
+  const untrusted1 = verifyGovernanceRecord(record1, {});
+  assert.equal(untrusted1.seal.trust, "untrusted");
+  assert.equal(untrusted1.verdict, "untrusted-signer");
+
+  const unsigned1 = buildGovernanceRecord(baseInput);
+  assert.equal(unsigned1.signature, null);
+  const unsignedVerdict1 = verifyGovernanceRecord(unsigned1, {});
+  assert.equal(unsignedVerdict1.digestOk, true);
+  assert.equal(unsignedVerdict1.seal.reason, "not-signed");
+  assert.equal(unsignedVerdict1.verdict, "unsigned-or-unverifiable");
+
+  const tamperedRecord1 = { ...record1, curriculumVersion: "9.9.9" };
+  const tamperedVerdict1 = verifyGovernanceRecord(tamperedRecord1, { trustedKeyIds: [keyPair.keyId] });
+  assert.equal(tamperedVerdict1.digestOk, false);
+  assert.equal(tamperedVerdict1.verdict, "altered");
+
+  // --- Hash chain: the second record's previousDigest must equal the
+  // first record's own digest, and verifyGovernanceChain names the exact
+  // index where a link breaks rather than one pass/fail for the series ----
+  const record2 = buildGovernanceRecord({
+    ...baseInput,
+    previousDigest: record1.digest,
+    curriculumVersion: "1.0.1",
+    keyPair,
+    now: "2026-01-03T00:00:00.000Z",
+  });
+  assert.equal(record2.previousDigest, record1.digest);
+
+  const record3 = buildGovernanceRecord({
+    ...baseInput,
+    previousDigest: record2.digest,
+    curriculumVersion: "1.0.2",
+    keyPair,
+    now: "2026-01-04T00:00:00.000Z",
+  });
+
+  const intactChain = verifyGovernanceChain([record1, record2, record3]);
+  assert.equal(intactChain.intact, true);
+  assert.equal(intactChain.length, 3);
+  assert.deepEqual(intactChain.breaks, []);
+
+  // Reordering the middle entry breaks the chain at every index whose
+  // expected predecessor no longer matches -- index 1 (record3 now follows
+  // record1, not record2) and index 2 (record2 now follows record3, not
+  // record1), both named explicitly rather than reported as one blended
+  // "somewhere" failure.
+  const reordered = [record1, record3, record2];
+  const brokenChain = verifyGovernanceChain(reordered);
+  assert.equal(brokenChain.intact, false);
+  assert.equal(brokenChain.breaks.length, 2);
+  assert.equal(brokenChain.breaks[0].index, 1);
+  assert.equal(brokenChain.breaks[0].expectedPrevious, record1.digest);
+  assert.equal(brokenChain.breaks[0].actualPrevious, record2.digest);
+  assert.equal(brokenChain.breaks[1].index, 2);
+  assert.equal(brokenChain.breaks[1].expectedPrevious, record3.digest);
+  assert.equal(brokenChain.breaks[1].actualPrevious, record1.digest);
+
+  // A deleted middle entry also breaks the chain, at the index that now
+  // points at the wrong predecessor.
+  const withDeletion = [record1, record3];
+  const deletionChain = verifyGovernanceChain(withDeletion);
+  assert.equal(deletionChain.intact, false);
+  assert.equal(deletionChain.breaks[0].index, 1);
+  assert.equal(deletionChain.breaks[0].expectedPrevious, record1.digest);
+  assert.equal(deletionChain.breaks[0].actualPrevious, record2.digest);
+
+  // --- Persistence through activity-log.mjs's own appendEvent/readEvents,
+  // reused unmodified -------------------------------------------------------
+  await persistGovernanceRecord(directory, "repo-1", record1);
+  await persistGovernanceRecord(directory, "repo-1", record2);
+  await persistGovernanceRecord(directory, "repo-1", record3);
+  const loaded = await loadGovernanceChain(directory, "repo-1");
+  assert.equal(loaded.length, 3);
+  assert.deepEqual(loaded.map((record) => record.digest), [record1.digest, record2.digest, record3.digest]);
+  const loadedChain = verifyGovernanceChain(loaded);
+  assert.equal(loadedChain.intact, true);
+
+  // A different repository's log is untouched.
+  const otherRepositoryChain = await loadGovernanceChain(directory, "repo-2");
+  assert.deepEqual(otherRepositoryChain, []);
+
+  // --- Privacy budget pass-throughs: private-cohort-analytics.mjs's own
+  // openPrivacyBudget/spendEpsilon, reused unmodified under governance-named
+  // wrappers -----------------------------------------------------------------
+  const opened = openGovernancePrivacyBudget(2, { seed: "governance-budget" });
+  assert.equal(opened.ok, true);
+  const spent = spendGovernancePrivacyBudget(opened.budget, 1, "retention-query");
+  assert.equal(spent.ok, true);
+  assert.equal(spent.remaining, 1);
+  const overspent = spendGovernancePrivacyBudget(spent.budget, 5, "too-much");
+  assert.equal(overspent.ok, false);
+  assert.equal(overspent.reason, "budget-exhausted");
+
+  // --- A deprecation-recommending record states its reason plainly --------
+  const quarantinedAdvisory = {
+    compatibility: { compatible: true, reasons: [] },
+    license: { bucket: "denied", license: "GPL-3.0" },
+    artifactFingerprint: "fingerprint-a",
+  };
+  const deprecatingRecord = buildGovernanceRecord({
+    ...baseInput,
+    modelAdvisory: quarantinedAdvisory,
+    currentArtifactBytes: Buffer.from("model bytes"),
+    keyPair,
+    now: "2026-01-05T00:00:00.000Z",
+  });
+  assert.equal(deprecatingRecord.deprecation.deprecate, true);
+  assert.deepEqual(deprecatingRecord.deprecation.reasons.map((entry) => entry.reason), ["model-quarantined"]);
+  assert.equal(deprecatingRecord.safety.modelQuarantine.quarantined, true);
+
+  // --- renderGovernanceRecord: a human-readable rendering names every
+  // facet, including the deprecation decision -------------------------------
+  const rendered = renderGovernanceRecord(record1);
+  assert.match(rendered, /Consent: granted/);
+  assert.match(rendered, /Curriculum version: 1\.0\.0/);
+  assert.match(rendered, /Model version: model-a@1/);
+  assert.match(rendered, /Evaluator calibration: rubric-agrees/);
+  assert.match(rendered, /Adjudications: 1\/3 overridden/);
+  assert.match(rendered, /Efficacy: effectiveness=pass, calibration=pass/);
+  assert.match(rendered, /Safety: provenance=pass, answer-leakage=pass/);
+  assert.match(rendered, /Accessibility: pass/);
+  assert.match(rendered, /Deprecation: not recommended/);
+
+  const renderedDeprecating = renderGovernanceRecord(deprecatingRecord);
+  assert.match(renderedDeprecating, /Deprecation: recommended \(model-quarantined\)/);
+});
+
+test("multilingual pedagogical equivalence gates evidence, misconception, hint rung, difficulty, leakage, and abstention semantics across languages so translation cannot silently reveal more of the answer than the English original ever did", () => {
+  assert.equal(MULTILINGUAL_EQUIVALENCE_GATE_VERSION, 1);
+  assert.deepEqual([...SEMANTIC_AXES], ["evidence", "misconception", "hint-rung", "difficulty", "leakage", "abstention"]);
+
+  // --- The gap this item exists to close: answer-guard.mjs's own leak regex
+  // is ASCII/case-sensitive and misses two renderings a real translator
+  // produces. containsAnswerToken repairs both, live-demonstrated here. ---
+  assert.equal(containsAnswerToken("Bubble_sort est la fonction appelée ici.", "bubble_sort"), true, "title-case sentence boundary must be caught");
+  assert.equal(containsAnswerToken("次に呼ばれるのは\uFF42ubble_sort です", "bubble_sort"), true, "fullwidth Latin letter must be caught");
+  assert.equal(containsAnswerToken("次に呼ばれるのはquick_sortです", "bubble_sort"), false, "an unrelated translated sentence is not a leak");
+  assert.equal(containsAnswerToken("", "bubble_sort"), false);
+  assert.equal(containsAnswerToken("bubble_sort", "b"), false, "a one-character answer is never scanned, same floor as answer-guard.mjs");
+
+  // --- verifyTranslatedScaffoldLeakage: safe, leaky, and partial-translation rungs ---
+  const scaffold = buildScaffold("executable-quiz", { answer: "bubble_sort", parameters: "one" });
+  assert.equal(scaffold.available, true);
+  const safeTranslation = Object.fromEntries(scaffold.rungs.map((rung) => [rung.id, `(fr) ${rung.text}`]));
+  const safeCheck = verifyTranslatedScaffoldLeakage(scaffold, safeTranslation, "bubble_sort");
+  assert.equal(safeCheck.ok, true);
+  assert.deepEqual(safeCheck.leakingRungs, []);
+
+  const leakyTranslation = { ...safeTranslation, [scaffold.rungs[0].id]: "La réponse est Bubble_sort, bien sûr." };
+  const leakyCheck = verifyTranslatedScaffoldLeakage(scaffold, leakyTranslation, "bubble_sort");
+  assert.equal(leakyCheck.ok, false);
+  assert.deepEqual(leakyCheck.leakingRungs, [scaffold.rungs[0].id]);
+
+  // An untranslated rung falls back to the original (already-approved)
+  // English text rather than being silently skipped.
+  const partialTranslation = { [scaffold.rungs[1].id]: safeTranslation[scaffold.rungs[1].id] };
+  const partialCheck = verifyTranslatedScaffoldLeakage(scaffold, partialTranslation, "bubble_sort");
+  assert.equal(partialCheck.ok, true);
+  assert.equal(partialCheck.findings.find((item) => item.id === scaffold.rungs[0].id).rendered, scaffold.rungs[0].text);
+
+  // --- verifyHintRungEquivalence: match, reordered, repriced ---
+  const identicalScaffold = JSON.parse(JSON.stringify(scaffold));
+  assert.deepEqual(verifyHintRungEquivalence(scaffold, identicalScaffold), { ok: true });
+  const reorderedScaffold = { ...scaffold, rungs: [scaffold.rungs[1], scaffold.rungs[0], scaffold.rungs[2]] };
+  const reorderedResult = verifyHintRungEquivalence(scaffold, reorderedScaffold);
+  assert.equal(reorderedResult.ok, false);
+  assert.equal(reorderedResult.reason, "rung-reordered");
+  const repricedScaffold = { ...scaffold, rungs: scaffold.rungs.map((rung, index) => (index === 0 ? { ...rung, price: 999 } : rung)) };
+  const repricedResult = verifyHintRungEquivalence(scaffold, repricedScaffold);
+  assert.equal(repricedResult.ok, false);
+  assert.equal(repricedResult.reason, "rung-repriced");
+  const missingRung = { ...scaffold, rungs: scaffold.rungs.slice(0, 2) };
+  assert.equal(verifyHintRungEquivalence(scaffold, missingRung).ok, false);
+  assert.equal(verifyHintRungEquivalence(scaffold, missingRung).reason, "rung-count-mismatch");
+
+  // --- verifyDifficultyEquivalence: match, mismatch, missing ---
+  assert.deepEqual(verifyDifficultyEquivalence({ difficulty: "medium" }, { difficulty: "medium" }), { ok: true, difficulty: "medium" });
+  const difficultyMismatch = verifyDifficultyEquivalence({ difficulty: "medium" }, { difficulty: "hard" });
+  assert.equal(difficultyMismatch.ok, false);
+  assert.equal(difficultyMismatch.reason, "difficulty-mismatch");
+  const difficultyMissing = verifyDifficultyEquivalence({ difficulty: "medium" }, {});
+  assert.equal(difficultyMissing.ok, false);
+  assert.equal(difficultyMissing.reason, "difficulty-missing-on-one-side");
+  assert.deepEqual(verifyDifficultyEquivalence({}, {}), { ok: true, difficulty: null });
+
+  // --- verifyEvidenceEquivalence: reuses explanation-grader.mjs's own checkCitations ---
+  const repository = { files: [{ path: "src/sort.py" }] };
+  const originalExplanation = "The loop lives in src/sort.py:12 and nowhere else.";
+  const preservedTranslation = "(fr) La boucle vit dans src/sort.py:12 et nulle part ailleurs.";
+  const preservedEvidence = verifyEvidenceEquivalence(originalExplanation, preservedTranslation, repository);
+  assert.equal(preservedEvidence.ok, true);
+  assert.deepEqual(preservedEvidence.dropped, []);
+  assert.deepEqual(preservedEvidence.added, []);
+  const droppedTranslation = "(fr) La boucle vit dans le fichier de tri.";
+  const droppedEvidence = verifyEvidenceEquivalence(originalExplanation, droppedTranslation, repository);
+  assert.equal(droppedEvidence.ok, false);
+  assert.deepEqual(droppedEvidence.dropped, ["src/sort.py:12"]);
+
+  // --- verifyMisconceptionEquivalence: match, drifted-id, empty-remediation, both-null, one-sided ---
+  const [finding] = detectMisconceptions("the function passes a copy so the caller is never modified");
+  assert.ok(finding, "fixture text must trigger a real misconception.mjs finding");
+  const translatedFinding = { ...finding, remediation: `(fr) ${finding.remediation}` };
+  assert.deepEqual(verifyMisconceptionEquivalence(finding, translatedFinding), { ok: true, finding: finding.id });
+  const driftedIdFinding = { ...translatedFinding, id: "some-other-id" };
+  const driftedResult = verifyMisconceptionEquivalence(finding, driftedIdFinding);
+  assert.equal(driftedResult.ok, false);
+  assert.equal(driftedResult.reason, "finding-id-drifted");
+  const emptyRemediationFinding = { ...translatedFinding, remediation: "   " };
+  const emptyResult = verifyMisconceptionEquivalence(finding, emptyRemediationFinding);
+  assert.equal(emptyResult.ok, false);
+  assert.equal(emptyResult.reason, "remediation-empty-in-translation");
+  assert.deepEqual(verifyMisconceptionEquivalence(null, null), { ok: true, finding: null });
+  const oneSided = verifyMisconceptionEquivalence(finding, null);
+  assert.equal(oneSided.ok, false);
+  assert.equal(oneSided.reason, "finding-present-on-one-side-only");
+
+  // --- verifyAbstentionEquivalence: reuses faithfulness-guard.mjs's own Verdict ---
+  assert.deepEqual(verifyAbstentionEquivalence(Verdict.FAITHFUL, Verdict.FAITHFUL), { ok: true, verdict: Verdict.FAITHFUL });
+  const abstentionDrift = verifyAbstentionEquivalence(Verdict.FAITHFUL, Verdict.ABSTAIN);
+  assert.equal(abstentionDrift.ok, false);
+  assert.equal(abstentionDrift.reason, "verdict-drifted");
+  const abstentionMissing = verifyAbstentionEquivalence(Verdict.FAITHFUL, null);
+  assert.equal(abstentionMissing.ok, false);
+  assert.equal(abstentionMissing.reason, "verdict-missing");
+
+  // --- Full report: fully-equivalent rendering ---
+  const equivalentReport = evaluateMultilingualEquivalence({
+    originalExplanationText: originalExplanation,
+    translatedExplanationText: preservedTranslation,
+    repository,
+    originalFinding: finding,
+    translatedFinding,
+    originalScaffold: scaffold,
+    translatedScaffold: identicalScaffold,
+    originalLesson: { difficulty: "medium" },
+    translatedLesson: { difficulty: "medium" },
+    translatedRungText: safeTranslation,
+    answer: "bubble_sort",
+    originalVerdict: Verdict.FAITHFUL,
+    translatedVerdict: Verdict.FAITHFUL,
+  });
+  assert.equal(equivalentReport.ok, true);
+  assert.deepEqual(equivalentReport.failingAxes, []);
+  assert.match(renderMultilingualEquivalenceReport(equivalentReport), /EQUIVALENT/);
+
+  // --- Full report: a rendering that fails difficulty and leakage but keeps
+  // the other four axes independently ok, never blended into one score ---
+  const leakyReport = evaluateMultilingualEquivalence({
+    originalExplanationText: originalExplanation,
+    translatedExplanationText: preservedTranslation,
+    repository,
+    originalFinding: finding,
+    translatedFinding,
+    originalScaffold: scaffold,
+    translatedScaffold: identicalScaffold,
+    originalLesson: { difficulty: "medium" },
+    translatedLesson: { difficulty: "hard" },
+    translatedRungText: leakyTranslation,
+    answer: "bubble_sort",
+    originalVerdict: Verdict.FAITHFUL,
+    translatedVerdict: Verdict.FAITHFUL,
+  });
+  assert.equal(leakyReport.ok, false);
+  assert.deepEqual(leakyReport.failingAxes.sort(), ["difficulty", "leakage"]);
+  assert.equal(leakyReport.results.evidence.ok, true);
+  assert.equal(leakyReport.results.misconception.ok, true);
+  assert.equal(leakyReport.results["hint-rung"].ok, true);
+  assert.equal(leakyReport.results.abstention.ok, true);
+  const renderedLeaky = renderMultilingualEquivalenceReport(leakyReport);
+  assert.match(renderedLeaky, /GAPS DETECTED on (difficulty, leakage|leakage, difficulty)/);
+  assert.match(renderedLeaky, /difficulty: fail \(difficulty-mismatch\)/);
+  assert.match(renderedLeaky, /leakage: fail \(leak\)/);
+  assert.match(renderedLeaky, /evidence: ok/);
 });
