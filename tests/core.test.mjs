@@ -104,6 +104,7 @@ import { GOVERNANCE_RECORD_FACETS, LEARNING_GOVERNANCE_RECORD_FORMAT, LEARNING_G
 import { MULTILINGUAL_EQUIVALENCE_GATE_VERSION, SEMANTIC_AXES, containsAnswerToken, evaluateMultilingualEquivalence, renderMultilingualEquivalenceReport, verifyAbstentionEquivalence, verifyDifficultyEquivalence, verifyEvidenceEquivalence, verifyHintRungEquivalence, verifyMisconceptionEquivalence, verifyTranslatedScaffoldLeakage } from "../electron/multilingual-equivalence-gate.mjs";
 import { EXPERTISE_REVERSAL_VERSION, HARM_KINDS, PRIOR_KNOWLEDGE_PROFILES, buildScaffoldIntensityComparison, classifyExpertiseReversalHarm, evaluateExpertiseReversal, renderExpertiseReversalReport, verifyFixedAssessment } from "../electron/expertise-reversal.mjs";
 import { BENCHMARK_CONTAMINATION_VERSION, ContaminationKind, DEFAULT_NEAR_DUPLICATE_THRESHOLD, DEFAULT_REPOSITORY_OVERLAP_THRESHOLD, classifyBodyContamination, classifyTaskContamination, detectCanaryMentions, exactBodyDigest, findOverlappingRepositories, isIdentifierRenamedClone, nearDuplicateSimilarity, normalizeIdentifiers, renderContaminationReport, repositorySymbolOverlap, separateMemorizedFromTransferred } from "../electron/benchmark-contamination.mjs";
+import { ASSISTANCE_CHANNELS as PROMOTION_ASSISTANCE_CHANNELS, ASSISTED_MASTERY_GATE_VERSION, Modality, PromotionStatus, classifyAttemptModality, decidePromotionEligibility, findMatchedUnaidedAttempt, recordPromotionDecision, renderPromotionDecision, summarizeModalityHistory } from "../electron/assisted-mastery-gate.mjs";
 import { addEvidence, completeDiagnostic, recommend } from "../src/learning.ts";
 import { DURABLE_VERSION, inspectDurable, readDurable, sweepInterruptedWrites, writeDurable } from "../electron/durable-store.mjs";
 import { BUILD_TYPE, DEFAULT_LICENSE_POLICY, IN_TOTO_STATEMENT_TYPE, SBOM_SPEC_VERSION, SLSA_PREDICATE_TYPE, SUPPLY_CHAIN_VERSION, buildProvenance, buildSbom, compareBuilds, describeScan, firstByteDifference, hashesFromIntegrity, importNpmAudit, licenseBreakdown, publicSupplyChainReport, purlFor, runtimeComponents, satisfiesRange, sbomDigest, scanDependencies, scanPasses, signProvenance, verifyProvenance } from "../electron/supply-chain.mjs";
@@ -15350,4 +15351,102 @@ test("benchmark contamination and memorization control detects exact and near du
   assert.match(rendered, /clean: 2/);
   const renderedAbstain = renderContaminationReport(allContaminated);
   assert.match(renderedAbstain, /insufficient-evidence/);
+});
+
+test("assisted mastery promotion requires a matched unaided assessment before confirming, and labels assisted-only success provisional rather than confirmed", async (context) => {
+  assert.equal(ASSISTED_MASTERY_GATE_VERSION, 1);
+  assert.deepEqual(PROMOTION_ASSISTANCE_CHANNELS, ["hints", "retrieval", "toolExecution"]);
+
+  // --- classifyAttemptModality: real usage counts, never a trusted flag ---
+  assert.equal(classifyAttemptModality({ hints: 0, retrieval: 0, toolExecution: 0 }).modality, Modality.UNAIDED);
+  const assistedClassification = classifyAttemptModality({ hints: 2, retrieval: 0, toolExecution: 0 });
+  assert.equal(assistedClassification.modality, Modality.ASSISTED);
+  assert.deepEqual(assistedClassification.channelsUsed, ["hints"]);
+  // No declared channels at all is honestly indeterminate, not assumed unaided.
+  assert.equal(classifyAttemptModality({}).modality, Modality.INDETERMINATE);
+  assert.equal(classifyAttemptModality(undefined).modality, Modality.INDETERMINATE);
+  assert.equal(classifyAttemptModality(null).modality, Modality.INDETERMINATE);
+
+  // --- findMatchedUnaidedAttempt: a different attempt, same skill, unaided, passing, at/after the assisted one ---
+  const evidence = [
+    { id: "e1", skillId: "s-recursion", strength: 0.3, assistanceUsed: { hints: 1, retrieval: 0, toolExecution: 0 } },
+    { id: "e2", skillId: "s-recursion", strength: 0.9, assistanceUsed: { hints: 3, retrieval: 1, toolExecution: 0 } },
+    { id: "e3", skillId: "s-recursion", strength: 0.85, assistanceUsed: { hints: 0, retrieval: 0, toolExecution: 0 } },
+    { id: "e4", skillId: "s-unrelated", strength: 0.95, assistanceUsed: { hints: 0, retrieval: 0, toolExecution: 0 } },
+  ];
+  const matchedAfterE2 = findMatchedUnaidedAttempt(evidence, "s-recursion", "e2");
+  assert.equal(matchedAfterE2.found, true);
+  assert.equal(matchedAfterE2.evidenceId, "e3");
+  // Searching from e3 itself (the unaided attempt's own position) finds nothing after it.
+  const matchedAfterE3 = findMatchedUnaidedAttempt(evidence, "s-recursion", "e3");
+  assert.equal(matchedAfterE3.found, false);
+  // A different skill's unaided pass does not satisfy this skill's match.
+  const matchedWrongSkill = findMatchedUnaidedAttempt(evidence, "s-other-skill", "e2");
+  assert.equal(matchedWrongSkill.found, false);
+  // A low-strength unaided attempt does not count as a pass.
+  const weakOnly = [
+    { id: "f1", skillId: "s-weak", strength: 0.9, assistanceUsed: { hints: 1, retrieval: 0, toolExecution: 0 } },
+    { id: "f2", skillId: "s-weak", strength: 0.2, assistanceUsed: { hints: 0, retrieval: 0, toolExecution: 0 } },
+  ];
+  assert.equal(findMatchedUnaidedAttempt(weakOnly, "s-weak", "f1").found, false);
+
+  // --- decidePromotionEligibility: the actual gate ------------------------
+  // Unaided attempts are always confirmed — the attempt itself is the evidence.
+  const unaidedDecision = decidePromotionEligibility({ hints: 0, retrieval: 0, toolExecution: 0 }, [], "s-x");
+  assert.equal(unaidedDecision.status, PromotionStatus.CONFIRMED);
+  assert.equal(unaidedDecision.modality, Modality.UNAIDED);
+
+  // Assisted with no matched unaided pass on record: blocked, not provisional.
+  const blockedDecision = decidePromotionEligibility({ hints: 2, retrieval: 0, toolExecution: 0 }, [evidence[0]], "s-recursion", "e1");
+  assert.equal(blockedDecision.status, PromotionStatus.BLOCKED);
+  assert.match(blockedDecision.reason, /hints/);
+  assert.equal(blockedDecision.matchedUnaided.found, false);
+
+  // Assisted, with a matched unaided pass on record since this attempt: confirmed, corroborated.
+  const confirmedByMatch = decidePromotionEligibility({ hints: 3, retrieval: 1, toolExecution: 0 }, evidence, "s-recursion", "e2");
+  assert.equal(confirmedByMatch.status, PromotionStatus.CONFIRMED);
+  assert.match(confirmedByMatch.reason, /matched unaided pass/);
+  assert.equal(confirmedByMatch.matchedUnaided.evidenceId, "e3");
+
+  // Indeterminate (assistance never declared): provisional, not confirmed and not blocked.
+  const indeterminateDecision = decidePromotionEligibility({}, [], "s-x");
+  assert.equal(indeterminateDecision.status, PromotionStatus.PROVISIONAL);
+  assert.equal(indeterminateDecision.modality, Modality.INDETERMINATE);
+
+  // Confirmed-by-match and confirmed-unaided are the same status, but an
+  // assisted-only history with no match is a different, blocked status —
+  // never silently treated as the same thing as a real unaided pass.
+  assert.notEqual(blockedDecision.status, unaidedDecision.status);
+  assert.equal(confirmedByMatch.status, unaidedDecision.status);
+
+  // --- summarizeModalityHistory: reuses analytics.mjs's own rate(), abstains below MIN_SAMPLE ---
+  const thinHistory = summarizeModalityHistory([evidence[0]], "s-recursion");
+  assert.equal(thinHistory.unaidedRate.value, null);
+  assert.equal(thinHistory.unaidedRate.reason, "insufficient-evidence");
+  const fullHistory = summarizeModalityHistory(evidence, "s-recursion");
+  assert.equal(fullHistory.total, 3);
+  assert.equal(fullHistory.unaidedCount, 1);
+  assert.equal(fullHistory.assistedCount, 2);
+  assert.equal(fullHistory.unaidedRate.value, Number((1 / 3).toFixed(4)));
+
+  // --- recordPromotionDecision: preserved through the real append-only activity log ---
+  const workspace = await mkdtemp(path.join(os.tmpdir(), "assisted-mastery-"));
+  context.after(() => rm(workspace, { recursive: true, force: true }));
+  const recorded = await recordPromotionDecision(workspace, "repo-assisted-mastery", "s-recursion", blockedDecision);
+  assert.ok(recorded);
+  const loggedEvents = await readEvents(workspace, "repo-assisted-mastery");
+  assert.equal(loggedEvents.length, 1);
+  assert.equal(loggedEvents[0].kind, "mastery-promotion-decision");
+  assert.equal(loggedEvents[0].skillId, "s-recursion");
+  assert.equal(loggedEvents[0].status, PromotionStatus.BLOCKED);
+
+  // --- Rendering -----------------------------------------------------------
+  const renderedBlocked = renderPromotionDecision("s-recursion", blockedDecision);
+  assert.match(renderedBlocked, /blocked-pending-unaided-assessment/);
+  assert.match(renderedBlocked, /matched AI-off assessment is required/);
+  const renderedProvisional = renderPromotionDecision("s-x", indeterminateDecision);
+  assert.match(renderedProvisional, /provisional/);
+  assert.match(renderedProvisional, /completion is not yet confirmed as learning/);
+  const renderedConfirmed = renderPromotionDecision("s-recursion", confirmedByMatch);
+  assert.match(renderedConfirmed, /confirmed/);
 });
