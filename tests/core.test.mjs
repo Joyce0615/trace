@@ -105,6 +105,7 @@ import { MULTILINGUAL_EQUIVALENCE_GATE_VERSION, SEMANTIC_AXES, containsAnswerTok
 import { EXPERTISE_REVERSAL_VERSION, HARM_KINDS, PRIOR_KNOWLEDGE_PROFILES, buildScaffoldIntensityComparison, classifyExpertiseReversalHarm, evaluateExpertiseReversal, renderExpertiseReversalReport, verifyFixedAssessment } from "../electron/expertise-reversal.mjs";
 import { BENCHMARK_CONTAMINATION_VERSION, ContaminationKind, DEFAULT_NEAR_DUPLICATE_THRESHOLD, DEFAULT_REPOSITORY_OVERLAP_THRESHOLD, classifyBodyContamination, classifyTaskContamination, detectCanaryMentions, exactBodyDigest, findOverlappingRepositories, isIdentifierRenamedClone, nearDuplicateSimilarity, normalizeIdentifiers, renderContaminationReport, repositorySymbolOverlap, separateMemorizedFromTransferred } from "../electron/benchmark-contamination.mjs";
 import { ASSISTANCE_CHANNELS as PROMOTION_ASSISTANCE_CHANNELS, ASSISTED_MASTERY_GATE_VERSION, Modality, PromotionStatus, classifyAttemptModality, decidePromotionEligibility, findMatchedUnaidedAttempt, recordPromotionDecision, renderPromotionDecision, summarizeModalityHistory } from "../electron/assisted-mastery-gate.mjs";
+import { CODE_OWNERSHIP_CHECKPOINT_VERSION, OWNERSHIP_LABELS, OwnershipVerdict, buildReconstructionTask, classifyOwnershipClaim, decideOwnershipCheckpoint, recordOwnershipCheckpoint, renderOwnershipCheckpoint, sampleClaimsForVerification, verifyOwnershipClaim } from "../electron/code-ownership-checkpoint.mjs";
 import { addEvidence, completeDiagnostic, recommend } from "../src/learning.ts";
 import { DURABLE_VERSION, inspectDurable, readDurable, sweepInterruptedWrites, writeDurable } from "../electron/durable-store.mjs";
 import { BUILD_TYPE, DEFAULT_LICENSE_POLICY, IN_TOTO_STATEMENT_TYPE, SBOM_SPEC_VERSION, SLSA_PREDICATE_TYPE, SUPPLY_CHAIN_VERSION, buildProvenance, buildSbom, compareBuilds, describeScan, firstByteDifference, hashesFromIntegrity, importNpmAudit, licenseBreakdown, publicSupplyChainReport, purlFor, runtimeComponents, satisfiesRange, sbomDigest, scanDependencies, scanPasses, signProvenance, verifyProvenance } from "../electron/supply-chain.mjs";
@@ -15449,4 +15450,121 @@ test("assisted mastery promotion requires a matched unaided assessment before co
   assert.match(renderedProvisional, /completion is not yet confirmed as learning/);
   const renderedConfirmed = renderPromotionDecision("s-recursion", confirmedByMatch);
   assert.match(renderedConfirmed, /confirmed/);
+});
+
+test("code authorship and ownership checkpoints sample learner claims for verification and route unverifiable ownership to a reconstruction task instead of persisting mastery", async (context) => {
+  assert.equal(CODE_OWNERSHIP_CHECKPOINT_VERSION, 1);
+  assert.deepEqual(OWNERSHIP_LABELS, ["authored", "understood", "unexplained"]);
+
+  const repository = {
+    symbols: [
+      { name: "computeAverage", path: "src/math.py", line: 3 },
+      { name: "computeMax", path: "src/math.py", line: 10 },
+      { name: "helper", path: "src/util.py", line: 1 },
+      { name: "<module>", path: "src/util.py", line: 0 },
+    ],
+  };
+
+  // --- classifyOwnershipClaim: rejects unknown labels and unknown symbols ---
+  const goodClaim = { label: "authored", symbol: "computeAverage", path: "src/math.py" };
+  const classified = classifyOwnershipClaim(goodClaim, repository);
+  assert.equal(classified.valid, true);
+  assert.equal(classified.line, 3);
+
+  const unknownLabel = classifyOwnershipClaim({ label: "mine", symbol: "computeAverage", path: "src/math.py" }, repository);
+  assert.equal(unknownLabel.valid, false);
+  assert.match(unknownLabel.reason, /unknown ownership label/);
+
+  const unknownSymbol = classifyOwnershipClaim({ label: "authored", symbol: "nonexistent", path: "src/math.py" }, repository);
+  assert.equal(unknownSymbol.valid, false);
+  assert.match(unknownSymbol.reason, /not found/);
+
+  // --- sampleClaimsForVerification: deterministic stride, unexplained always forced in ---
+  const claims = [
+    { label: "authored", symbol: "computeAverage", path: "src/math.py" },
+    { label: "understood", symbol: "computeMax", path: "src/math.py" },
+    { label: "unexplained", symbol: "helper", path: "src/util.py" },
+  ];
+  const sampledSmall = sampleClaimsForVerification(claims, 5);
+  assert.equal(sampledSmall.length, 3); // smaller than size: everything included
+  assert.ok(sampledSmall.some((claim) => claim.label === "unexplained"));
+
+  const manyClaims = Array.from({ length: 10 }, (unused, index) => ({
+    label: index % 3 === 0 ? "unexplained" : "authored",
+    symbol: `sym${index}`,
+    path: `f${index}.py`,
+  }));
+  const sampled = sampleClaimsForVerification(manyClaims, 3);
+  const unexplainedCount = manyClaims.filter((claim) => claim.label === "unexplained").length;
+  // Every unexplained claim is present even though the stride size is smaller than the full set.
+  for (const claim of manyClaims) {
+    if (claim.label === "unexplained") assert.ok(sampled.some((entry) => entry.symbol === claim.symbol));
+  }
+  assert.ok(sampled.length >= unexplainedCount);
+  // Re-running the identical sample is deterministic.
+  const sampledAgain = sampleClaimsForVerification(manyClaims, 3);
+  assert.deepEqual(sampled.map((claim) => claim.symbol), sampledAgain.map((claim) => claim.symbol));
+
+  // --- verifyOwnershipClaim: unexplained is never verifiable by construction ---
+  const unexplainedClaim = claims[2];
+  const unexplainedVerification = verifyOwnershipClaim(unexplainedClaim, "", repository);
+  assert.equal(unexplainedVerification.verdict, OwnershipVerdict.RECONSTRUCTION_REQUIRED);
+  assert.match(unexplainedVerification.reason, /self-labeled unexplained/);
+
+  // A good explanation names the symbol and its neighborhood: verified.
+  const goodExplanation = "computeAverage calls computeMax internally to normalize the result.";
+  const goodVerification = verifyOwnershipClaim(goodClaim, goodExplanation, repository);
+  assert.equal(goodVerification.verdict, OwnershipVerdict.VERIFIED);
+  assert.equal(goodVerification.mentionedOwnSymbol, true);
+  assert.equal(goodVerification.mentionedOther, true);
+
+  // A non-answer that never names the claimed symbol does not verify.
+  const nonAnswer = verifyOwnershipClaim(goodClaim, "I wrote this myself, trust me.", repository);
+  assert.equal(nonAnswer.verdict, OwnershipVerdict.RECONSTRUCTION_REQUIRED);
+  assert.match(nonAnswer.reason, /never named 'computeAverage'/);
+
+  // Naming only the claimed symbol itself, with nothing else about its neighborhood, also does not verify.
+  const onlySelf = verifyOwnershipClaim(goodClaim, "computeAverage computes an average.", repository);
+  assert.equal(onlySelf.verdict, OwnershipVerdict.RECONSTRUCTION_REQUIRED);
+  assert.match(onlySelf.reason, /never named any other symbol/);
+
+  // --- decideOwnershipCheckpoint: the actual routing ---
+  const verifiedDecision = decideOwnershipCheckpoint(goodClaim, goodVerification);
+  assert.equal(verifiedDecision.route, "persist-mastery");
+
+  const unverifiedDecision = decideOwnershipCheckpoint(goodClaim, nonAnswer);
+  assert.equal(unverifiedDecision.route, "reconstruction-task");
+
+  const unsampledDecision = decideOwnershipCheckpoint(goodClaim, null);
+  assert.equal(unsampledDecision.route, "persist-mastery");
+  assert.equal(unsampledDecision.verdict, null);
+
+  // --- buildReconstructionTask: refuses synthetic frame names ---
+  const task = buildReconstructionTask(unexplainedClaim);
+  assert.equal(task.available, true);
+  assert.equal(task.anchor.symbol, "helper");
+  assert.match(task.prompt, /routed here instead of being counted toward mastery/);
+
+  const syntheticClaim = { label: "unexplained", symbol: "<module>", path: "src/util.py", line: 0 };
+  const refusedTask = buildReconstructionTask(syntheticClaim);
+  assert.equal(refusedTask.available, false);
+  assert.match(refusedTask.reason, /synthetic frame name/);
+
+  // --- recordOwnershipCheckpoint: preserved through the real append-only activity log ---
+  const workspace = await mkdtemp(path.join(os.tmpdir(), "ownership-checkpoint-"));
+  context.after(() => rm(workspace, { recursive: true, force: true }));
+  const recorded = await recordOwnershipCheckpoint(workspace, "repo-ownership", goodClaim, nonAnswer, unverifiedDecision);
+  assert.ok(recorded);
+  const loggedEvents = await readEvents(workspace, "repo-ownership");
+  assert.equal(loggedEvents.length, 1);
+  assert.equal(loggedEvents[0].kind, "code-ownership-checkpoint");
+  assert.equal(loggedEvents[0].symbol, "computeAverage");
+  assert.equal(loggedEvents[0].route, "reconstruction-task");
+
+  // --- Rendering -----------------------------------------------------------
+  const renderedRouted = renderOwnershipCheckpoint(goodClaim, unverifiedDecision);
+  assert.match(renderedRouted, /reconstruction-task/);
+  assert.match(renderedRouted, /Mastery is not persisted/);
+  const renderedPersisted = renderOwnershipCheckpoint(goodClaim, verifiedDecision);
+  assert.match(renderedPersisted, /persist-mastery/);
 });
