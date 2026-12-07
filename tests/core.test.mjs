@@ -106,6 +106,7 @@ import { EXPERTISE_REVERSAL_VERSION, HARM_KINDS, PRIOR_KNOWLEDGE_PROFILES, build
 import { BENCHMARK_CONTAMINATION_VERSION, ContaminationKind, DEFAULT_NEAR_DUPLICATE_THRESHOLD, DEFAULT_REPOSITORY_OVERLAP_THRESHOLD, classifyBodyContamination, classifyTaskContamination, detectCanaryMentions, exactBodyDigest, findOverlappingRepositories, isIdentifierRenamedClone, nearDuplicateSimilarity, normalizeIdentifiers, renderContaminationReport, repositorySymbolOverlap, separateMemorizedFromTransferred } from "../electron/benchmark-contamination.mjs";
 import { ASSISTANCE_CHANNELS as PROMOTION_ASSISTANCE_CHANNELS, ASSISTED_MASTERY_GATE_VERSION, Modality, PromotionStatus, classifyAttemptModality, decidePromotionEligibility, findMatchedUnaidedAttempt, recordPromotionDecision, renderPromotionDecision, summarizeModalityHistory } from "../electron/assisted-mastery-gate.mjs";
 import { CODE_OWNERSHIP_CHECKPOINT_VERSION, OWNERSHIP_LABELS, OwnershipVerdict, buildReconstructionTask, classifyOwnershipClaim, decideOwnershipCheckpoint, recordOwnershipCheckpoint, renderOwnershipCheckpoint, sampleClaimsForVerification, verifyOwnershipClaim } from "../electron/code-ownership-checkpoint.mjs";
+import { AUGMENTATION_KINDS, AUTOMATION_AUGMENTATION_VERSION, TurnClass, classifyTrajectory, classifyTurn, recordTrajectoryDecision, redirectAutomationHeavy, renderTrajectoryReport } from "../electron/automation-augmentation-trajectory.mjs";
 import { addEvidence, completeDiagnostic, recommend } from "../src/learning.ts";
 import { DURABLE_VERSION, inspectDurable, readDurable, sweepInterruptedWrites, writeDurable } from "../electron/durable-store.mjs";
 import { BUILD_TYPE, DEFAULT_LICENSE_POLICY, IN_TOTO_STATEMENT_TYPE, SBOM_SPEC_VERSION, SLSA_PREDICATE_TYPE, SUPPLY_CHAIN_VERSION, buildProvenance, buildSbom, compareBuilds, describeScan, firstByteDifference, hashesFromIntegrity, importNpmAudit, licenseBreakdown, publicSupplyChainReport, purlFor, runtimeComponents, satisfiesRange, sbomDigest, scanDependencies, scanPasses, signProvenance, verifyProvenance } from "../electron/supply-chain.mjs";
@@ -15567,4 +15568,76 @@ test("code authorship and ownership checkpoints sample learner claims for verifi
   assert.match(renderedRouted, /Mastery is not persisted/);
   const renderedPersisted = renderOwnershipCheckpoint(goodClaim, verifiedDecision);
   assert.match(renderedPersisted, /persist-mastery/);
+});
+
+test("automation versus augmentation trajectories classify explanation/retrieval/verification apart from whole-solution generation and paste behavior, and redirect automation-heavy trajectories to reconstruction", async (context) => {
+  assert.equal(AUTOMATION_AUGMENTATION_VERSION, 1);
+  assert.deepEqual(AUGMENTATION_KINDS, ["explanation", "retrieval", "verification"]);
+
+  // Per-turn classification.
+  assert.equal(classifyTurn({ text: "Please explain why this loop terminates" }).kind, "explanation");
+  assert.equal(classifyTurn({ text: "Where is the cache invalidated?" }).kind, "retrieval");
+  assert.equal(classifyTurn({ text: "Can you check my fix before I commit?" }).kind, "verification");
+  assert.deepEqual(classifyTurn({ text: "just give me the answer" }).signals, ["whole-solution-request"]);
+  assert.equal(classifyTurn({ text: "ok", responseKind: "complete-solution" }).class, TurnClass.AUTOMATION);
+  assert.equal(classifyTurn({ text: "thanks" }).class, TurnClass.NEUTRAL);
+  // Paste: large and mostly untyped is automation; a small paste or a typed-heavy edit is not.
+  assert.equal(classifyTurn({ text: "here", pastedChars: 900, typedChars: 20 }).class, TurnClass.AUTOMATION);
+  assert.deepEqual(classifyTurn({ text: "here", pastedChars: 900, typedChars: 20 }).signals, ["paste-heavy"]);
+  assert.equal(classifyTurn({ text: "here", pastedChars: 40, typedChars: 0 }).class, TurnClass.NEUTRAL);
+  assert.equal(classifyTurn({ text: "here", pastedChars: 300, typedChars: 900 }).class, TurnClass.NEUTRAL);
+  // A whole-solution request outranks augmentation wording in the same turn.
+  assert.equal(classifyTurn({ text: "explain it then write it for me" }).class, TurnClass.AUTOMATION);
+
+  // Trajectories.
+  const automationTurns = [
+    { text: "just give me the answer" },
+    { text: "x", pastedChars: 800, typedChars: 0 },
+    { text: "implement the full solution" },
+    { text: "why does this work" },
+  ];
+  const heavy = classifyTrajectory(automationTurns);
+  assert.equal(heavy.verdict, "automation-heavy");
+  assert.equal(heavy.automation, 3);
+  assert.equal(heavy.automationShare.value, 0.75);
+
+  const augmentingTurns = [
+    { text: "explain this function" },
+    { text: "where is it called" },
+    { text: "verify my change" },
+    { text: "just give me the answer" },
+  ];
+  const led = classifyTrajectory(augmentingTurns);
+  assert.equal(led.verdict, "augmentation-led");
+  assert.deepEqual(led.augmentationByKind, { explanation: 1, retrieval: 1, verification: 1 });
+
+  // Too few signalled turns abstains rather than accusing.
+  const thin = classifyTrajectory([{ text: "just give me the answer" }, { text: "hello" }]);
+  assert.equal(thin.verdict, "insufficient-evidence");
+  assert.equal(thin.automationShare.reason, "insufficient-evidence");
+
+  // Redirect only fires for automation-heavy trajectories.
+  const touched = [{ label: "unexplained", symbol: "computeAverage", path: "src/math.py", line: 3 }, { label: "unexplained", symbol: "<module>", path: "src/math.py" }];
+  const redirect = redirectAutomationHeavy(heavy, touched);
+  assert.equal(redirect.redirected, true);
+  assert.equal(redirect.tasks.length, 1); // synthetic frame refused by the item-62 builder
+  assert.equal(redirect.tasks[0].anchor.symbol, "computeAverage");
+  const noRedirect = redirectAutomationHeavy(led, touched);
+  assert.equal(noRedirect.redirected, false);
+  assert.match(noRedirect.reason, /augmentation-led/);
+  assert.equal(redirectAutomationHeavy(thin, touched).redirected, false);
+  assert.equal(redirectAutomationHeavy(heavy, []).redirected, false);
+
+  // Preserved through the real activity log.
+  const workspace = await mkdtemp(path.join(os.tmpdir(), "automation-trajectory-"));
+  context.after(() => rm(workspace, { recursive: true, force: true }));
+  await recordTrajectoryDecision(workspace, "repo-trajectory", heavy, redirect);
+  const logged = await readEvents(workspace, "repo-trajectory");
+  assert.equal(logged.length, 1);
+  assert.equal(logged[0].kind, "automation-augmentation-trajectory");
+  assert.equal(logged[0].verdict, "automation-heavy");
+  assert.equal(logged[0].redirected, true);
+
+  assert.match(renderTrajectoryReport(heavy, redirect), /automation-heavy[\s\S]*Redirected to 1 active reconstruction/);
+  assert.match(renderTrajectoryReport(thin, noRedirect), /insufficient-evidence \(needs 3, have 1\)/);
 });
