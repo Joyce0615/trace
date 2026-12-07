@@ -107,6 +107,7 @@ import { BENCHMARK_CONTAMINATION_VERSION, ContaminationKind, DEFAULT_NEAR_DUPLIC
 import { ASSISTANCE_CHANNELS as PROMOTION_ASSISTANCE_CHANNELS, ASSISTED_MASTERY_GATE_VERSION, Modality, PromotionStatus, classifyAttemptModality, decidePromotionEligibility, findMatchedUnaidedAttempt, recordPromotionDecision, renderPromotionDecision, summarizeModalityHistory } from "../electron/assisted-mastery-gate.mjs";
 import { CODE_OWNERSHIP_CHECKPOINT_VERSION, OWNERSHIP_LABELS, OwnershipVerdict, buildReconstructionTask, classifyOwnershipClaim, decideOwnershipCheckpoint, recordOwnershipCheckpoint, renderOwnershipCheckpoint, sampleClaimsForVerification, verifyOwnershipClaim } from "../electron/code-ownership-checkpoint.mjs";
 import { AUGMENTATION_KINDS, AUTOMATION_AUGMENTATION_VERSION, TurnClass, classifyTrajectory, classifyTurn, recordTrajectoryDecision, redirectAutomationHeavy, renderTrajectoryReport } from "../electron/automation-augmentation-trajectory.mjs";
+import { RECALL_DELAY_HOURS, UNAIDED_RECALL_KIND, buildBugLocalizationTask, buildCuedRecallTask, gradeBugLocalization, gradeCuedRecall, immediateVersusDelayed, recallProbeDue, recordRecallProbe } from "../electron/unaided-recall-probe.mjs";
 import { addEvidence, completeDiagnostic, recommend } from "../src/learning.ts";
 import { DURABLE_VERSION, inspectDurable, readDurable, sweepInterruptedWrites, writeDurable } from "../electron/durable-store.mjs";
 import { BUILD_TYPE, DEFAULT_LICENSE_POLICY, IN_TOTO_STATEMENT_TYPE, SBOM_SPEC_VERSION, SLSA_PREDICATE_TYPE, SUPPLY_CHAIN_VERSION, buildProvenance, buildSbom, compareBuilds, describeScan, firstByteDifference, hashesFromIntegrity, importNpmAudit, licenseBreakdown, publicSupplyChainReport, purlFor, runtimeComponents, satisfiesRange, sbomDigest, scanDependencies, scanPasses, signProvenance, verifyProvenance } from "../electron/supply-chain.mjs";
@@ -15640,4 +15641,45 @@ test("automation versus augmentation trajectories classify explanation/retrieval
 
   assert.match(renderTrajectoryReport(heavy, redirect), /automation-heavy[\s\S]*Redirected to 1 active reconstruction/);
   assert.match(renderTrajectoryReport(thin, noRedirect), /insufficient-evidence \(needs 3, have 1\)/);
+});
+
+test("48-hour unaided recall probes are due only after the delay, hide the answer, and report immediate and delayed accuracy separately", async (context) => {
+  assert.equal(RECALL_DELAY_HOURS, 48);
+  assert.equal(recallProbeDue("2026-12-01T00:00:00Z", "2026-12-02T23:00:00Z").due, false);
+  assert.equal(recallProbeDue("2026-12-01T00:00:00Z", "2026-12-03T00:00:00Z").due, true);
+  assert.equal(recallProbeDue("nope", "2026-12-03T00:00:00Z").due, false);
+
+  const cued = buildCuedRecallTask({ name: "computeAverage", path: "src/math.py" });
+  assert.deepEqual(cued.conditions, { repositoryAccess: false, aiAccess: false });
+  assert.ok(!cued.prompt.includes("computeAverage"), "the cue must not contain the full answer");
+  assert.equal(gradeCuedRecall(cued, "it is computeAverage, returns the mean").correct, true);
+  assert.equal(gradeCuedRecall(cued, "no idea").correct, false);
+  assert.equal(buildCuedRecallTask({ name: "<module>", path: "a.py" }).available, false);
+
+  const localize = buildBugLocalizationTask("Averages ignore the last item.", "src/math.py");
+  assert.equal(gradeBugLocalization(localize, "./src/math.py").correct, true);
+  assert.equal(gradeBugLocalization(localize, "src/util.py").correct, false);
+  assert.equal(buildBugLocalizationTask("", "a.py").available, false);
+
+  const workspace = await mkdtemp(path.join(os.tmpdir(), "unaided-recall-"));
+  context.after(() => rm(workspace, { recursive: true, force: true }));
+  await recordRecallProbe(workspace, "repo-recall", cued, { correct: false }, 50);
+  const logged = await readEvents(workspace, "repo-recall");
+  assert.equal(logged[0].kind, UNAIDED_RECALL_KIND);
+  assert.equal(logged[0].elapsedHours, 50);
+
+  const events = [
+    ...[true, true, true, true].map((correct) => ({ kind: "executable-quiz", correct })),
+    ...[true, false, false].map((correct) => ({ kind: UNAIDED_RECALL_KIND, correct, unaided: true, elapsedHours: 60 })),
+    { kind: UNAIDED_RECALL_KIND, correct: true, unaided: true, elapsedHours: 5 },
+    { kind: UNAIDED_RECALL_KIND, correct: true, unaided: false, elapsedHours: 80 },
+  ];
+  const report = immediateVersusDelayed(events);
+  assert.equal(report.immediate.value, 1);
+  assert.equal(report.delayed.value, Number((1 / 3).toFixed(4)));
+  assert.equal(report.excludedProbes, 2);
+  assert.equal(report.gap, Number((1 - 1 / 3).toFixed(4)));
+  const thin = immediateVersusDelayed(events.slice(0, 5));
+  assert.equal(thin.delayed.reason, "insufficient-evidence");
+  assert.equal(thin.gap, null);
 });
