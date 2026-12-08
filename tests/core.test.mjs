@@ -108,6 +108,7 @@ import { ASSISTANCE_CHANNELS as PROMOTION_ASSISTANCE_CHANNELS, ASSISTED_MASTERY_
 import { CODE_OWNERSHIP_CHECKPOINT_VERSION, OWNERSHIP_LABELS, OwnershipVerdict, buildReconstructionTask, classifyOwnershipClaim, decideOwnershipCheckpoint, recordOwnershipCheckpoint, renderOwnershipCheckpoint, sampleClaimsForVerification, verifyOwnershipClaim } from "../electron/code-ownership-checkpoint.mjs";
 import { AUGMENTATION_KINDS, AUTOMATION_AUGMENTATION_VERSION, TurnClass, classifyTrajectory, classifyTurn, recordTrajectoryDecision, redirectAutomationHeavy, renderTrajectoryReport } from "../electron/automation-augmentation-trajectory.mjs";
 import { RECALL_DELAY_HOURS, UNAIDED_RECALL_KIND, buildBugLocalizationTask, buildCuedRecallTask, gradeBugLocalization, gradeCuedRecall, immediateVersusDelayed, recallProbeDue, recordRecallProbe } from "../electron/unaided-recall-probe.mjs";
+import { CONFIDENCE_CALIBRATION_VERSION, brierScore, calibrationReport, evidenceTriggers, expectedCalibrationError, hasRationale, recordCalibration } from "../electron/confidence-calibration.mjs";
 import { addEvidence, completeDiagnostic, recommend } from "../src/learning.ts";
 import { DURABLE_VERSION, inspectDurable, readDurable, sweepInterruptedWrites, writeDurable } from "../electron/durable-store.mjs";
 import { BUILD_TYPE, DEFAULT_LICENSE_POLICY, IN_TOTO_STATEMENT_TYPE, SBOM_SPEC_VERSION, SLSA_PREDICATE_TYPE, SUPPLY_CHAIN_VERSION, buildProvenance, buildSbom, compareBuilds, describeScan, firstByteDifference, hashesFromIntegrity, importNpmAudit, licenseBreakdown, publicSupplyChainReport, purlFor, runtimeComponents, satisfiesRange, sbomDigest, scanDependencies, scanPasses, signProvenance, verifyProvenance } from "../electron/supply-chain.mjs";
@@ -15682,4 +15683,44 @@ test("48-hour unaided recall probes are due only after the delay, hide the answe
   const thin = immediateVersusDelayed(events.slice(0, 5));
   assert.equal(thin.delayed.reason, "insufficient-evidence");
   assert.equal(thin.gap, null);
+});
+
+test("confidence calibration computes Brier and ECE, abstains on thin samples, and triggers evidence tasks for confident errors and unsupported correct answers", async (context) => {
+  assert.equal(CONFIDENCE_CALIBRATION_VERSION, 1);
+  const perfect = [{ confidence: 1, correct: true }, { confidence: 0, correct: false }];
+  assert.equal(brierScore(perfect), 0);
+  assert.equal(expectedCalibrationError(perfect), 0);
+  assert.equal(brierScore([]), null);
+  // Always 90% sure, right half the time: ECE = |0.5 - 0.9| = 0.4.
+  const overconfident = [true, false, true, false].map((correct, index) => ({ id: `o${index}`, confidence: 0.9, correct }));
+  assert.equal(expectedCalibrationError(overconfident), 0.4);
+  assert.equal(brierScore(overconfident), 0.41);
+  // Unusable records are ignored, not counted as zero.
+  assert.equal(brierScore([{ confidence: 2, correct: true }, { confidence: "x", correct: true }, { confidence: 0.5 }]), null);
+
+  assert.equal(hasRationale({ rationale: "because the loop returns early" }), true);
+  assert.equal(hasRationale({ rationale: "trust me" }), false);
+
+  const triggers = evidenceTriggers([
+    { id: "a", confidence: 0.95, correct: false },
+    { id: "b", confidence: 0.6, correct: false },
+    { id: "c", confidence: 0.7, correct: true },
+    { id: "d", confidence: 0.7, correct: true, rationale: "line 12 returns before the append" },
+    { id: "e", confidence: 0.7, correct: true, evidenceIds: ["ev1"] },
+  ]);
+  assert.deepEqual(triggers.map((trigger) => [trigger.id, trigger.reason]), [["a", "confident-error"], ["c", "correct-without-evidence"]]);
+
+  const report = calibrationReport(overconfident);
+  assert.equal(report.verdict, "measured");
+  assert.equal(report.ece, 0.4);
+  const thin = calibrationReport(perfect);
+  assert.equal(thin.verdict, "insufficient-evidence");
+  assert.equal(thin.brier, null);
+
+  const workspace = await mkdtemp(path.join(os.tmpdir(), "calibration-"));
+  context.after(() => rm(workspace, { recursive: true, force: true }));
+  await recordCalibration(workspace, "repo-calibration", report);
+  const logged = await readEvents(workspace, "repo-calibration");
+  assert.equal(logged[0].kind, "confidence-calibration");
+  assert.equal(logged[0].ece, 0.4);
 });
