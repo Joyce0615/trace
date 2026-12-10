@@ -109,6 +109,7 @@ import { CODE_OWNERSHIP_CHECKPOINT_VERSION, OWNERSHIP_LABELS, OwnershipVerdict, 
 import { AUGMENTATION_KINDS, AUTOMATION_AUGMENTATION_VERSION, TurnClass, classifyTrajectory, classifyTurn, recordTrajectoryDecision, redirectAutomationHeavy, renderTrajectoryReport } from "../electron/automation-augmentation-trajectory.mjs";
 import { RECALL_DELAY_HOURS, UNAIDED_RECALL_KIND, buildBugLocalizationTask, buildCuedRecallTask, gradeBugLocalization, gradeCuedRecall, immediateVersusDelayed, recallProbeDue, recordRecallProbe } from "../electron/unaided-recall-probe.mjs";
 import { CONFIDENCE_CALIBRATION_VERSION, brierScore, calibrationReport, evidenceTriggers, expectedCalibrationError, hasRationale, recordCalibration } from "../electron/confidence-calibration.mjs";
+import { CONTRIBUTION_KINDS, LEARNER_CONTRIBUTION_VERSION, buildContributionReceipt, gateCompletePatch, recordContributionDecision, validateContribution } from "../electron/learner-contribution-gate.mjs";
 import { addEvidence, completeDiagnostic, recommend } from "../src/learning.ts";
 import { DURABLE_VERSION, inspectDurable, readDurable, sweepInterruptedWrites, writeDurable } from "../electron/durable-store.mjs";
 import { BUILD_TYPE, DEFAULT_LICENSE_POLICY, IN_TOTO_STATEMENT_TYPE, SBOM_SPEC_VERSION, SLSA_PREDICATE_TYPE, SUPPLY_CHAIN_VERSION, buildProvenance, buildSbom, compareBuilds, describeScan, firstByteDifference, hashesFromIntegrity, importNpmAudit, licenseBreakdown, publicSupplyChainReport, purlFor, runtimeComponents, satisfiesRange, sbomDigest, scanDependencies, scanPasses, signProvenance, verifyProvenance } from "../electron/supply-chain.mjs";
@@ -15723,4 +15724,48 @@ test("confidence calibration computes Brier and ECE, abstains on thin samples, a
   const logged = await readEvents(workspace, "repo-calibration");
   assert.equal(logged[0].kind, "confidence-calibration");
   assert.equal(logged[0].ece, 0.4);
+});
+
+test("learner contribution gate blocks a complete patch until an explanation, prediction, test design, or modification is on record, and stores a digest receipt instead of the text", async (context) => {
+  assert.equal(LEARNER_CONTRIBUTION_VERSION, 1);
+  assert.deepEqual(CONTRIBUTION_KINDS, ["explanation", "prediction", "test-design", "local-modification"]);
+
+  assert.equal(validateContribution({ kind: "explanation", text: "it loops until the queue is empty then returns" }).valid, true);
+  assert.equal(validateContribution({ kind: "explanation", text: "idk" }).valid, false);
+  assert.equal(validateContribution({ kind: "prediction", text: "returns 3", correct: false }).valid, true);
+  assert.equal(validateContribution({ kind: "prediction", text: "returns 3" }).valid, false);
+  assert.equal(validateContribution({ kind: "local-modification", diff: "--- a\n+++ b\n" }).valid, false);
+  assert.equal(validateContribution({ kind: "local-modification", diff: "--- a\n+++ b\n-x = 1\n+x = 2\n" }).valid, true);
+  assert.equal(validateContribution({ kind: "vibes", text: "a b c d e f g h i" }).valid, false);
+
+  // Ordinary help is never gated.
+  const ordinary = gateCompletePatch("why does this loop stop?", []);
+  assert.equal(ordinary.allowed, true);
+  assert.equal(ordinary.gated, false);
+
+  // A whole-solution request with no contribution, or only invalid ones, is blocked.
+  const none = gateCompletePatch("just give me the answer", []);
+  assert.equal(none.allowed, false);
+  assert.match(none.reason, /no learner contribution/);
+  const weak = gateCompletePatch("fix it for me", [{ kind: "explanation", text: "idk" }]);
+  assert.equal(weak.allowed, false);
+  assert.match(weak.reason, /at least 8 words/);
+
+  // A valid contribution unlocks it and yields a digest receipt without the text.
+  const secretText = "the retry loop doubles the delay each time and caps it at thirty seconds";
+  const allowed = gateCompletePatch("write it for me", [{ kind: "explanation", text: "idk" }, { kind: "explanation", text: secretText }]);
+  assert.equal(allowed.allowed, true);
+  assert.equal(allowed.receipt.kind, "explanation");
+  assert.match(allowed.receipt.digest, /^[0-9a-f]{64}$/);
+  assert.equal(allowed.receipt.words, 14);
+  assert.ok(!JSON.stringify(allowed.receipt).includes("retry loop"));
+  assert.equal(buildContributionReceipt({ kind: "explanation", text: secretText }).digest, allowed.receipt.digest);
+
+  const workspace = await mkdtemp(path.join(os.tmpdir(), "contribution-gate-"));
+  context.after(() => rm(workspace, { recursive: true, force: true }));
+  await recordContributionDecision(workspace, "repo-contribution", allowed);
+  const logged = await readEvents(workspace, "repo-contribution");
+  assert.equal(logged[0].kind, "learner-contribution-gate");
+  assert.equal(logged[0].digest, allowed.receipt.digest);
+  assert.ok(!JSON.stringify(logged[0]).includes("retry loop"));
 });
