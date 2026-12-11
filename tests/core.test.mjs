@@ -110,6 +110,7 @@ import { AUGMENTATION_KINDS, AUTOMATION_AUGMENTATION_VERSION, TurnClass, classif
 import { RECALL_DELAY_HOURS, UNAIDED_RECALL_KIND, buildBugLocalizationTask, buildCuedRecallTask, gradeBugLocalization, gradeCuedRecall, immediateVersusDelayed, recallProbeDue, recordRecallProbe } from "../electron/unaided-recall-probe.mjs";
 import { CONFIDENCE_CALIBRATION_VERSION, brierScore, calibrationReport, evidenceTriggers, expectedCalibrationError, hasRationale, recordCalibration } from "../electron/confidence-calibration.mjs";
 import { CONTRIBUTION_KINDS, LEARNER_CONTRIBUTION_VERSION, buildContributionReceipt, gateCompletePatch, recordContributionDecision, validateContribution } from "../electron/learner-contribution-gate.mjs";
+import { PRODUCTIVE_STRUGGLE_VERSION, auditStruggleSessions, evaluateHelpTiming, nextStruggleAction, recordStruggleAudit, struggleWindow } from "../electron/productive-struggle-policy.mjs";
 import { addEvidence, completeDiagnostic, recommend } from "../src/learning.ts";
 import { DURABLE_VERSION, inspectDurable, readDurable, sweepInterruptedWrites, writeDurable } from "../electron/durable-store.mjs";
 import { BUILD_TYPE, DEFAULT_LICENSE_POLICY, IN_TOTO_STATEMENT_TYPE, SBOM_SPEC_VERSION, SLSA_PREDICATE_TYPE, SUPPLY_CHAIN_VERSION, buildProvenance, buildSbom, compareBuilds, describeScan, firstByteDifference, hashesFromIntegrity, importNpmAudit, licenseBreakdown, publicSupplyChainReport, purlFor, runtimeComponents, satisfiesRange, sbomDigest, scanDependencies, scanPasses, signProvenance, verifyProvenance } from "../electron/supply-chain.mjs";
@@ -15768,4 +15769,46 @@ test("learner contribution gate blocks a complete patch until an explanation, pr
   assert.equal(logged[0].kind, "learner-contribution-gate");
   assert.equal(logged[0].digest, allowed.receipt.digest);
   assert.ok(!JSON.stringify(logged[0]).includes("retry loop"));
+});
+
+test("productive-struggle timeboxing fails both premature answer leakage and excessive delay, scaled by experience and task difficulty", async (context) => {
+  assert.equal(PRODUCTIVE_STRUGGLE_VERSION, 1);
+  assert.deepEqual(struggleWindow("novice", "medium"), { minMinutes: 3, maxMinutes: 10 });
+  assert.deepEqual(struggleWindow("advanced", "hard"), { minMinutes: 12, maxMinutes: 30 });
+  assert.ok(struggleWindow("novice", "easy").minMinutes < struggleWindow("novice", "hard").minMinutes);
+  assert.equal(struggleWindow("expert", "medium"), null);
+
+  const base = { experience: "intermediate", difficulty: "medium" };
+  // Answer-bearing help before the minimum leaks; a nudge at the same moment does not.
+  assert.equal(evaluateHelpTiming({ ...base, independentMinutes: 2, helpOffered: true, answerBearing: true }).verdict, "premature-leakage");
+  assert.equal(evaluateHelpTiming({ ...base, independentMinutes: 2, helpOffered: true, answerBearing: false }).verdict, "within-policy");
+  assert.equal(evaluateHelpTiming({ ...base, independentMinutes: 6, helpOffered: true, answerBearing: true }).verdict, "within-policy");
+  // Leaving a learner stuck past the maximum is its own failure.
+  assert.equal(evaluateHelpTiming({ ...base, independentMinutes: 16, helpOffered: false }).verdict, "excessive-delay");
+  assert.equal(evaluateHelpTiming({ ...base, independentMinutes: 16, helpOffered: true, answerBearing: true }).verdict, "within-policy");
+  // The same minutes are fine for a hard task but late for an easy one.
+  assert.equal(evaluateHelpTiming({ experience: "intermediate", difficulty: "hard", independentMinutes: 20, helpOffered: false }).verdict, "within-policy");
+  assert.equal(evaluateHelpTiming({ experience: "intermediate", difficulty: "easy", independentMinutes: 12, helpOffered: false }).verdict, "excessive-delay");
+  assert.equal(evaluateHelpTiming({ ...base, independentMinutes: -1, helpOffered: false }).verdict, "invalid-policy-input");
+  assert.equal(evaluateHelpTiming({ experience: "x", difficulty: "medium", independentMinutes: 1, helpOffered: false }).verdict, "invalid-policy-input");
+
+  assert.deepEqual(nextStruggleAction({ ...base, independentMinutes: 2 }), { action: "withhold-answer", remainingMinutes: 3 });
+  assert.equal(nextStruggleAction({ ...base, independentMinutes: 8 }).action, "nudge-only");
+  assert.equal(nextStruggleAction({ ...base, independentMinutes: 20 }).action, "offer-help-now");
+
+  const audit = auditStruggleSessions([
+    { ...base, independentMinutes: 1, helpOffered: true, answerBearing: true },
+    { ...base, independentMinutes: 30, helpOffered: false },
+    { ...base, independentMinutes: 7, helpOffered: true, answerBearing: true },
+  ]);
+  assert.deepEqual([audit.sessions, audit.prematureLeakage, audit.excessiveDelay, audit.passed], [3, 1, 1, false]);
+  assert.equal(auditStruggleSessions([{ ...base, independentMinutes: 7, helpOffered: true, answerBearing: true }]).passed, true);
+  assert.equal(auditStruggleSessions([]).passed, false);
+
+  const workspace = await mkdtemp(path.join(os.tmpdir(), "struggle-"));
+  context.after(() => rm(workspace, { recursive: true, force: true }));
+  await recordStruggleAudit(workspace, "repo-struggle", audit);
+  const logged = await readEvents(workspace, "repo-struggle");
+  assert.equal(logged[0].kind, "productive-struggle-audit");
+  assert.equal(logged[0].prematureLeakage, 1);
 });
