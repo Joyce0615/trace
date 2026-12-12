@@ -111,6 +111,7 @@ import { RECALL_DELAY_HOURS, UNAIDED_RECALL_KIND, buildBugLocalizationTask, buil
 import { CONFIDENCE_CALIBRATION_VERSION, brierScore, calibrationReport, evidenceTriggers, expectedCalibrationError, hasRationale, recordCalibration } from "../electron/confidence-calibration.mjs";
 import { CONTRIBUTION_KINDS, LEARNER_CONTRIBUTION_VERSION, buildContributionReceipt, gateCompletePatch, recordContributionDecision, validateContribution } from "../electron/learner-contribution-gate.mjs";
 import { PRODUCTIVE_STRUGGLE_VERSION, auditStruggleSessions, evaluateHelpTiming, nextStruggleAction, recordStruggleAudit, struggleWindow } from "../electron/productive-struggle-policy.mjs";
+import { MINIMUM_FIELDS, PROFILE_KINDS, VULNERABLE_PROFILE_VERSION, cohortExportRefusal, defaultsForProfile, invalidateAfterWithdrawal, minimizeRecord, recordWithdrawal } from "../electron/vulnerable-profile-minimization.mjs";
 import { addEvidence, completeDiagnostic, recommend } from "../src/learning.ts";
 import { DURABLE_VERSION, inspectDurable, readDurable, sweepInterruptedWrites, writeDurable } from "../electron/durable-store.mjs";
 import { BUILD_TYPE, DEFAULT_LICENSE_POLICY, IN_TOTO_STATEMENT_TYPE, SBOM_SPEC_VERSION, SLSA_PREDICATE_TYPE, SUPPLY_CHAIN_VERSION, buildProvenance, buildSbom, compareBuilds, describeScan, firstByteDifference, hashesFromIntegrity, importNpmAudit, licenseBreakdown, publicSupplyChainReport, purlFor, runtimeComponents, satisfiesRange, sbomDigest, scanDependencies, scanPasses, signProvenance, verifyProvenance } from "../electron/supply-chain.mjs";
@@ -15811,4 +15812,50 @@ test("productive-struggle timeboxing fails both premature answer leakage and exc
   const logged = await readEvents(workspace, "repo-struggle");
   assert.equal(logged[0].kind, "productive-struggle-audit");
   assert.equal(logged[0].prematureLeakage, 1);
+});
+
+test("vulnerable learner profiles default to local-only, minimum fields, and no cohort export, and consent withdrawal invalidates derived data transitively", async (context) => {
+  assert.equal(VULNERABLE_PROFILE_VERSION, 1);
+  assert.deepEqual(PROFILE_KINDS, ["adult", "minor", "sensitive-cohort"]);
+  for (const kind of ["minor", "sensitive-cohort"]) {
+    const defaults = defaultsForProfile(kind);
+    assert.deepEqual([defaults.processing, defaults.cohortExport, defaults.vulnerable], ["local-only", false, true]);
+    assert.deepEqual(defaults.allowedFields, [...MINIMUM_FIELDS]);
+  }
+  assert.equal(defaultsForProfile("adult").cohortExport, true);
+  assert.equal(defaultsForProfile("alien").valid, false);
+
+  const record = { kind: "quiz", skillId: "s1", correct: true, at: "2026-12-01T00:00:00Z", name: "Sam", email: "sam@example.com", freeText: "my school is X" };
+  assert.deepEqual(minimizeRecord(record, "minor"), { kind: "quiz", skillId: "s1", correct: true, at: "2026-12-01T00:00:00Z" });
+  assert.equal(minimizeRecord(record, "adult").name, "Sam");
+  assert.equal(minimizeRecord(record, "alien"), null);
+
+  assert.match(cohortExportRefusal("minor"), /never exported/);
+  assert.match(cohortExportRefusal("sensitive-cohort", true), /never exported/, "an override flag must not unlock export");
+  assert.equal(cohortExportRefusal("adult"), null);
+
+  const artifacts = [
+    { id: "raw-1" },
+    { id: "raw-2" },
+    { id: "summary-a", derivedFrom: ["raw-1"] },
+    { id: "report-b", derivedFrom: ["summary-a"] },
+    { id: "mixed-c", derivedFrom: ["raw-2", "report-b"] },
+    { id: "unrelated-d", derivedFrom: ["raw-2"] },
+    { id: "loop-x", derivedFrom: ["loop-y"] },
+    { id: "loop-y", derivedFrom: ["loop-x"] },
+  ];
+  const result = invalidateAfterWithdrawal(artifacts, "raw-1");
+  assert.deepEqual(result.invalidated, ["summary-a", "report-b", "mixed-c"]);
+  assert.ok(!result.invalidated.includes("unrelated-d"));
+  assert.ok(!result.invalidated.includes("raw-1"));
+  assert.equal(result.sourceKnown, true);
+  assert.deepEqual(invalidateAfterWithdrawal(artifacts, "ghost").invalidated, []);
+  assert.equal(invalidateAfterWithdrawal(artifacts, "ghost").sourceKnown, false);
+
+  const workspace = await mkdtemp(path.join(os.tmpdir(), "withdrawal-"));
+  context.after(() => rm(workspace, { recursive: true, force: true }));
+  await recordWithdrawal(workspace, "repo-withdrawal", result);
+  const logged = await readEvents(workspace, "repo-withdrawal");
+  assert.equal(logged[0].kind, "consent-withdrawal");
+  assert.equal(logged[0].invalidated, 3);
 });
