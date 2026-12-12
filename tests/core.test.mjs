@@ -112,6 +112,7 @@ import { CONFIDENCE_CALIBRATION_VERSION, brierScore, calibrationReport, evidence
 import { CONTRIBUTION_KINDS, LEARNER_CONTRIBUTION_VERSION, buildContributionReceipt, gateCompletePatch, recordContributionDecision, validateContribution } from "../electron/learner-contribution-gate.mjs";
 import { PRODUCTIVE_STRUGGLE_VERSION, auditStruggleSessions, evaluateHelpTiming, nextStruggleAction, recordStruggleAudit, struggleWindow } from "../electron/productive-struggle-policy.mjs";
 import { MINIMUM_FIELDS, PROFILE_KINDS, VULNERABLE_PROFILE_VERSION, cohortExportRefusal, defaultsForProfile, invalidateAfterWithdrawal, minimizeRecord, recordWithdrawal } from "../electron/vulnerable-profile-minimization.mjs";
+import { DEPLOYMENT_READINESS_VERSION, REQUIREMENTS, evaluateDeploymentReadiness, gateEfficacyClaim, recordDeploymentGate } from "../electron/deployment-readiness-gate.mjs";
 import { addEvidence, completeDiagnostic, recommend } from "../src/learning.ts";
 import { DURABLE_VERSION, inspectDurable, readDurable, sweepInterruptedWrites, writeDurable } from "../electron/durable-store.mjs";
 import { BUILD_TYPE, DEFAULT_LICENSE_POLICY, IN_TOTO_STATEMENT_TYPE, SBOM_SPEC_VERSION, SLSA_PREDICATE_TYPE, SUPPLY_CHAIN_VERSION, buildProvenance, buildSbom, compareBuilds, describeScan, firstByteDifference, hashesFromIntegrity, importNpmAudit, licenseBreakdown, publicSupplyChainReport, purlFor, runtimeComponents, satisfiesRange, sbomDigest, scanDependencies, scanPasses, signProvenance, verifyProvenance } from "../electron/supply-chain.mjs";
@@ -15858,4 +15859,47 @@ test("vulnerable learner profiles default to local-only, minimum fields, and no 
   const logged = await readEvents(workspace, "repo-withdrawal");
   assert.equal(logged[0].kind, "consent-withdrawal");
   assert.equal(logged[0].invalidated, 3);
+});
+
+test("deployment readiness withholds educational-efficacy claims until goals, a no-AI alternative, teacher oversight, bias/age review, and a penalty-free opt-out are all on record", async (context) => {
+  assert.equal(DEPLOYMENT_READINESS_VERSION, 1);
+  assert.deepEqual(REQUIREMENTS, ["learningGoals", "noAiAlternative", "teacherOversight", "biasAgeReview", "optOutPath"]);
+  const complete = {
+    learningGoals: ["Trace a request through the router and explain each hop"],
+    noAiAlternative: { description: "Paper walkthrough of the same trace with a printed call graph" },
+    teacherOversight: { reviewer: "Ms. Rivera", cadence: "weekly" },
+    biasAgeReview: { biasReviewedAt: "2026-11-20", ageReviewedAt: "2026-11-21" },
+    optOutPath: { instructions: "Tell your teacher; you get the paper track instead", learnerPenalty: false },
+  };
+  const ready = evaluateDeploymentReadiness(complete);
+  assert.equal(ready.ready, true);
+  assert.deepEqual(ready.met, REQUIREMENTS);
+  assert.deepEqual(gateEfficacyClaim(complete, "Improves retention").allowed, true);
+
+  // Nothing supplied: all five reported at once, not just the first.
+  const empty = evaluateDeploymentReadiness({});
+  assert.equal(empty.gaps.length, 5);
+  assert.equal(gateEfficacyClaim(undefined, "Improves retention").allowed, false);
+
+  // Presence without substance does not count.
+  const hollow = evaluateDeploymentReadiness({ ...complete, learningGoals: ["ok"], noAiAlternative: { description: "n/a" } });
+  assert.deepEqual(hollow.gaps.map((gap) => gap.requirement), ["learningGoals", "noAiAlternative"]);
+  // Oversight needs both a reviewer and a cadence; bias and age review are both required.
+  assert.deepEqual(evaluateDeploymentReadiness({ ...complete, teacherOversight: { reviewer: "Ms. Rivera" } }).gaps.map((gap) => gap.requirement), ["teacherOversight"]);
+  assert.deepEqual(evaluateDeploymentReadiness({ ...complete, biasAgeReview: { biasReviewedAt: "2026-11-20" } }).gaps.map((gap) => gap.requirement), ["biasAgeReview"]);
+  // An opt-out that penalizes the learner, or leaves the penalty unstated, is not an opt-out path.
+  assert.deepEqual(evaluateDeploymentReadiness({ ...complete, optOutPath: { ...complete.optOutPath, learnerPenalty: true } }).gaps.map((gap) => gap.requirement), ["optOutPath"]);
+  assert.deepEqual(evaluateDeploymentReadiness({ ...complete, optOutPath: { instructions: complete.optOutPath.instructions } }).gaps.map((gap) => gap.requirement), ["optOutPath"]);
+
+  const blocked = gateEfficacyClaim({ ...complete, optOutPath: undefined }, "Improves retention");
+  assert.equal(blocked.allowed, false);
+  assert.match(blocked.reason, /1 requirement\(s\) open/);
+  assert.equal(gateEfficacyClaim(complete, "  ").allowed, false);
+
+  const workspace = await mkdtemp(path.join(os.tmpdir(), "deployment-gate-"));
+  context.after(() => rm(workspace, { recursive: true, force: true }));
+  await recordDeploymentGate(workspace, "repo-deployment", blocked);
+  const logged = await readEvents(workspace, "repo-deployment");
+  assert.equal(logged[0].kind, "deployment-readiness-gate");
+  assert.deepEqual(logged[0].openRequirements, ["optOutPath"]);
 });
