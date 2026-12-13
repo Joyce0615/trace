@@ -113,6 +113,7 @@ import { CONTRIBUTION_KINDS, LEARNER_CONTRIBUTION_VERSION, buildContributionRece
 import { PRODUCTIVE_STRUGGLE_VERSION, auditStruggleSessions, evaluateHelpTiming, nextStruggleAction, recordStruggleAudit, struggleWindow } from "../electron/productive-struggle-policy.mjs";
 import { MINIMUM_FIELDS, PROFILE_KINDS, VULNERABLE_PROFILE_VERSION, cohortExportRefusal, defaultsForProfile, invalidateAfterWithdrawal, minimizeRecord, recordWithdrawal } from "../electron/vulnerable-profile-minimization.mjs";
 import { DEPLOYMENT_READINESS_VERSION, REQUIREMENTS, evaluateDeploymentReadiness, gateEfficacyClaim, recordDeploymentGate } from "../electron/deployment-readiness-gate.mjs";
+import { CALIPER_CONTEXT, CALIPER_EXPORT_VERSION, EXPORTABLE_KINDS, OUTPUT_FIELDS, exportBatch, exportRefusal, pseudonymize, recordExport, toCaliperEvent } from "../electron/caliper-export.mjs";
 import { addEvidence, completeDiagnostic, recommend } from "../src/learning.ts";
 import { DURABLE_VERSION, inspectDurable, readDurable, sweepInterruptedWrites, writeDurable } from "../electron/durable-store.mjs";
 import { BUILD_TYPE, DEFAULT_LICENSE_POLICY, IN_TOTO_STATEMENT_TYPE, SBOM_SPEC_VERSION, SLSA_PREDICATE_TYPE, SUPPLY_CHAIN_VERSION, buildProvenance, buildSbom, compareBuilds, describeScan, firstByteDifference, hashesFromIntegrity, importNpmAudit, licenseBreakdown, publicSupplyChainReport, purlFor, runtimeComponents, satisfiesRange, sbomDigest, scanDependencies, scanPasses, signProvenance, verifyProvenance } from "../electron/supply-chain.mjs";
@@ -15902,4 +15903,53 @@ test("deployment readiness withholds educational-efficacy claims until goals, a 
   const logged = await readEvents(workspace, "repo-deployment");
   assert.equal(logged[0].kind, "deployment-readiness-gate");
   assert.deepEqual(logged[0].openRequirements, ["optOutPath"]);
+});
+
+test("Caliper export maps only consented, necessary, de-identified events and refuses raw prompts, secrets, and learner state", async (context) => {
+  assert.equal(CALIPER_EXPORT_VERSION, 1);
+  assert.ok(Object.keys(EXPORTABLE_KINDS).includes("executable-quiz"));
+  const options = { learnerId: "learner-42", pseudonymKey: "local-secret-key", consent: true };
+  const event = { kind: "executable-quiz", correct: true, at: "2026-12-01T10:00:00Z", taskId: "t1", path: "src/private/file.py", hints: 2 };
+
+  const mapped = toCaliperEvent(event, options);
+  assert.equal(mapped.exported, true);
+  assert.equal(mapped.record["@context"], CALIPER_CONTEXT);
+  assert.deepEqual(Object.keys(mapped.record).sort(), [...OUTPUT_FIELDS].sort());
+  assert.equal(mapped.record.outcome.result, "correct");
+  assert.equal(mapped.record.eventTime, "2026-12-01T10:00:00.000Z");
+  // De-identified: no learner id, no repository path, no task id leaves the machine.
+  const serialized = JSON.stringify(mapped.record);
+  assert.ok(!serialized.includes("learner-42") && !serialized.includes("src/private") && !serialized.includes("t1\""));
+  assert.equal(mapped.record.actor.id, pseudonymize("learner-42", "local-secret-key"));
+  assert.notEqual(pseudonymize("learner-42", "other-key"), mapped.record.actor.id);
+  assert.equal(pseudonymize("learner-43", "local-secret-key") === mapped.record.actor.id, false);
+
+  // Consent, necessity, content and secrets each refuse, with a reason.
+  assert.equal(exportRefusal(event, { consent: false }), "no consent on record");
+  assert.equal(toCaliperEvent(event, { ...options, consent: undefined }).exported, false);
+  assert.match(exportRefusal({ ...event, kind: "lesson-opened" }, { consent: true }), /no necessary Caliper mapping/);
+  for (const field of ["prompt", "answer", "code", "email", "learnerState"]) {
+    assert.match(exportRefusal({ ...event, [field]: "x" }, { consent: true }), new RegExp(`raw content fields: ${field}`));
+  }
+  assert.match(exportRefusal({ ...event, taskId: "ghp_" + "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8" }, { consent: true }), /secret-like/);
+  assert.match(exportRefusal({ ...event, at: "yesterday" }, { consent: true }), /timestamp/);
+  assert.match(toCaliperEvent(event, { ...options, pseudonymKey: "" }).reason, /no pseudonym key/);
+  // An event with no outcome flag simply carries no outcome.
+  assert.equal("outcome" in toCaliperEvent({ kind: "probe", at: event.at }, options).record, false);
+
+  // Extra, unknown input fields never reach the output.
+  const withExtra = toCaliperEvent({ ...event, internalNote: "do not export" }, options);
+  assert.ok(!JSON.stringify(withExtra.record).includes("do not export"));
+
+  const batch = exportBatch([event, { ...event, prompt: "write it" }, { kind: "lesson-opened", at: event.at }], options);
+  assert.equal(batch.records.length, 1);
+  assert.equal(batch.refused.length, 2);
+  assert.equal(exportBatch(undefined, options).records.length, 0);
+
+  const workspace = await mkdtemp(path.join(os.tmpdir(), "caliper-"));
+  context.after(() => rm(workspace, { recursive: true, force: true }));
+  await recordExport(workspace, "repo-caliper", batch);
+  const logged = await readEvents(workspace, "repo-caliper");
+  assert.equal(logged[0].kind, "caliper-export");
+  assert.deepEqual([logged[0].exported, logged[0].refused], [1, 2]);
 });
