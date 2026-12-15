@@ -112,6 +112,7 @@ import { CONFIDENCE_CALIBRATION_VERSION, brierScore, calibrationReport, evidence
 import { CONTRIBUTION_KINDS, LEARNER_CONTRIBUTION_VERSION, buildContributionReceipt, gateCompletePatch, recordContributionDecision, validateContribution } from "../electron/learner-contribution-gate.mjs";
 import { PRODUCTIVE_STRUGGLE_VERSION, auditStruggleSessions, evaluateHelpTiming, nextStruggleAction, recordStruggleAudit, struggleWindow } from "../electron/productive-struggle-policy.mjs";
 import { MINIMUM_FIELDS, PROFILE_KINDS, VULNERABLE_PROFILE_VERSION, cohortExportRefusal, defaultsForProfile, invalidateAfterWithdrawal, minimizeRecord, recordWithdrawal } from "../electron/vulnerable-profile-minimization.mjs";
+import { MIN_PREDICTION_CHARS, PREDICTION_BEFORE_REVEAL_VERSION, gateExplanationReveal, predictionRevealKey, recordPredictionBeforeReveal, revealExplanationIfPredicted, validatePrediction } from "../electron/prediction-before-reveal.mjs";
 import { DEPLOYMENT_READINESS_VERSION, REQUIREMENTS, evaluateDeploymentReadiness, gateEfficacyClaim, recordDeploymentGate } from "../electron/deployment-readiness-gate.mjs";
 import { CALIPER_CONTEXT, CALIPER_EXPORT_VERSION, EXPORTABLE_KINDS, OUTPUT_FIELDS, exportBatch, exportRefusal, pseudonymize, recordExport, toCaliperEvent } from "../electron/caliper-export.mjs";
 import { addEvidence, completeDiagnostic, recommend } from "../src/learning.ts";
@@ -15860,6 +15861,79 @@ test("vulnerable learner profiles default to local-only, minimum fields, and no 
   const logged = await readEvents(workspace, "repo-withdrawal");
   assert.equal(logged[0].kind, "consent-withdrawal");
   assert.equal(logged[0].invalidated, 3);
+});
+
+test("an AI explanation is only revealed once a real prediction for that question was recorded before it became available", async (context) => {
+  assert.equal(PREDICTION_BEFORE_REVEAL_VERSION, 1);
+  assert.equal(MIN_PREDICTION_CHARS, 3);
+  assert.equal(predictionRevealKey("repo-1", "q1"), "repo-1|q1");
+
+  const readyAt = "2026-12-14T12:00:00.000Z";
+  const before = "2026-12-14T11:59:00.000Z";
+  const after = "2026-12-14T12:01:00.000Z";
+
+  // A real prediction, recorded before the explanation was ready, is valid.
+  assert.equal(validatePrediction({ text: "it returns the sum", recordedAt: before }, readyAt).valid, true);
+  // Too short to be a real guess.
+  assert.equal(validatePrediction({ text: "x", recordedAt: before }, readyAt).valid, false);
+  // Recorded after the explanation was already available: the learner could have read it first.
+  assert.match(validatePrediction({ text: "it returns the sum", recordedAt: after }, readyAt).reason, /after the explanation/);
+  // Missing or unparsable timestamps are honestly invalid, not assumed early.
+  assert.match(validatePrediction({ text: "it returns the sum" }, readyAt).reason, /no recorded timestamp/);
+  assert.match(validatePrediction({ text: "it returns the sum", recordedAt: before }, "not-a-date").reason, /ready timestamp/);
+
+  // No prior predictions at all: the explanation is refused, never built.
+  const none = gateExplanationReveal({ repositoryId: "repo-1", questionId: "q1", explanationReadyAt: readyAt, priorPredictions: [] });
+  assert.equal(none.allowed, false);
+  assert.match(none.reason, /no prediction was recorded/);
+
+  // Every prior prediction is invalid (too short, or recorded late): still refused, with reasons.
+  const allInvalid = gateExplanationReveal({
+    repositoryId: "repo-1",
+    questionId: "q1",
+    explanationReadyAt: readyAt,
+    priorPredictions: [{ id: "p0", text: "x", recordedAt: before }, { id: "p1", text: "it returns the sum", recordedAt: after }],
+  });
+  assert.equal(allInvalid.allowed, false);
+  assert.match(allInvalid.reason, /at least 3 characters/);
+  assert.match(allInvalid.reason, /after the explanation/);
+
+  // One valid prediction among several invalid ones unlocks the reveal, naming which one satisfied it.
+  const allowed = gateExplanationReveal({
+    repositoryId: "repo-1",
+    questionId: "q1",
+    explanationReadyAt: readyAt,
+    priorPredictions: [{ id: "p0", text: "x", recordedAt: before }, { id: "p1", text: "it loops until empty", recordedAt: before }],
+  });
+  assert.equal(allowed.allowed, true);
+  assert.equal(allowed.satisfiedBy, "p1");
+
+  // Missing identifiers refuse outright, before any prediction is even considered.
+  const noQuestion = gateExplanationReveal({ repositoryId: "repo-1", questionId: null, explanationReadyAt: readyAt, priorPredictions: [{ id: "p1", text: "guess", recordedAt: before }] });
+  assert.equal(noQuestion.allowed, false);
+  assert.match(noQuestion.reason, /repository and question id/);
+
+  // The explanation builder is never called when the gate refuses.
+  let built = false;
+  const refused = revealExplanationIfPredicted(none, () => { built = true; return "the answer"; });
+  assert.equal(refused.revealed, false);
+  assert.equal(refused.explanation, null);
+  assert.equal(built, false);
+  assert.match(refused.reason, /no prediction was recorded/);
+
+  // Once allowed, the builder runs and its result is what is revealed.
+  const revealed = revealExplanationIfPredicted(allowed, () => "it loops until the queue is empty, then returns.");
+  assert.equal(revealed.revealed, true);
+  assert.equal(revealed.explanation, "it loops until the queue is empty, then returns.");
+
+  const workspace = await mkdtemp(path.join(os.tmpdir(), "prediction-reveal-"));
+  context.after(() => rm(workspace, { recursive: true, force: true }));
+  await recordPredictionBeforeReveal(workspace, "repo-prediction-reveal", "q1", allowed);
+  const logged = await readEvents(workspace, "repo-prediction-reveal");
+  assert.equal(logged[0].kind, "prediction-before-reveal");
+  assert.equal(logged[0].questionId, "q1");
+  assert.equal(logged[0].satisfiedBy, "p1");
+  assert.equal(logged[0].allowed, true);
 });
 
 test("deployment readiness withholds educational-efficacy claims until goals, a no-AI alternative, teacher oversight, bias/age review, and a penalty-free opt-out are all on record", async (context) => {
