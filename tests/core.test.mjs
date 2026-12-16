@@ -114,6 +114,7 @@ import { PRODUCTIVE_STRUGGLE_VERSION, auditStruggleSessions, evaluateHelpTiming,
 import { MINIMUM_FIELDS, PROFILE_KINDS, VULNERABLE_PROFILE_VERSION, cohortExportRefusal, defaultsForProfile, invalidateAfterWithdrawal, minimizeRecord, recordWithdrawal } from "../electron/vulnerable-profile-minimization.mjs";
 import { MIN_PREDICTION_CHARS, PREDICTION_BEFORE_REVEAL_VERSION, gateExplanationReveal, predictionRevealKey, recordPredictionBeforeReveal, revealExplanationIfPredicted, validatePrediction } from "../electron/prediction-before-reveal.mjs";
 import { ERROR_REFUTATION_VERSION, buildRefutationExercise, gradeRefutation, publicRefutationExercise, recordRefutationOutcome } from "../electron/error-refutation.mjs";
+import { TRANSFER_MASTERY_GATE_VERSION, decideMasteryPromotionOnTransfer, findPassingTransferChecks, isTransferCheck, recordTransferGateDecision } from "../electron/transfer-mastery-gate.mjs";
 import { DEPLOYMENT_READINESS_VERSION, REQUIREMENTS, evaluateDeploymentReadiness, gateEfficacyClaim, recordDeploymentGate } from "../electron/deployment-readiness-gate.mjs";
 import { CALIPER_CONTEXT, CALIPER_EXPORT_VERSION, EXPORTABLE_KINDS, OUTPUT_FIELDS, exportBatch, exportRefusal, pseudonymize, recordExport, toCaliperEvent } from "../electron/caliper-export.mjs";
 import { addEvidence, completeDiagnostic, recommend } from "../src/learning.ts";
@@ -16098,4 +16099,91 @@ test("Caliper export maps only consented, necessary, de-identified events and re
   const logged = await readEvents(workspace, "repo-caliper");
   assert.equal(logged[0].kind, "caliper-export");
   assert.deepEqual([logged[0].exported, logged[0].refused], [1, 2]);
+});
+
+test("mastery promotion is gated on a passing transfer check against a new, structurally related task, not raw mastery alone", () => {
+  assert.equal(TRANSFER_MASTERY_GATE_VERSION, 1);
+
+  // Same chain transfer-probe.mjs's own test already uses:
+  // app/queue.py -> app/worker.py -> app/report.py -> app/archive.py.
+  const graph = {
+    nodes: [
+      { id: "file:app/queue.py", kind: "file", key: "app/queue.py" },
+      { id: "file:app/worker.py", kind: "file", key: "app/worker.py" },
+      { id: "file:app/report.py", kind: "file", key: "app/report.py" },
+      { id: "file:app/unrelated.py", kind: "file", key: "app/unrelated.py" },
+    ],
+    edges: [
+      { from: "file:app/worker.py", to: "file:app/queue.py", kind: "imports" },
+      { from: "file:app/report.py", to: "file:app/worker.py", kind: "imports" },
+    ],
+  };
+  const skill = { id: "skill-queue", anchors: [{ path: "app/queue.py", line: 1, symbol: "enqueue" }] };
+
+  // The anchor itself is never a transfer check: it is the practiced task, not a new one.
+  const onAnchor = isTransferCheck(skill, "app/queue.py", graph, []);
+  assert.equal(onAnchor.eligible, false);
+  assert.match(onAnchor.reason, /skill's own anchors/);
+
+  // A file with no graph path to the skill does not count either.
+  const unrelated = isTransferCheck(skill, "app/unrelated.py", graph, []);
+  assert.equal(unrelated.eligible, false);
+  assert.match(unrelated.reason, /not structurally related/);
+
+  // A structurally related, unseen file is a real transfer check.
+  const related = isTransferCheck(skill, "app/report.py", graph, []);
+  assert.equal(related.eligible, true);
+  assert.equal(related.hops, 2);
+
+  // A related file the learner already studied does not count as "new".
+  const studied = isTransferCheck(skill, "app/worker.py", graph, ["app/worker.py"]);
+  assert.equal(studied.eligible, false);
+
+  const attempts = [
+    { path: "app/queue.py", correct: true, at: "2026-12-01T00:00:00Z" }, // the practiced task itself: not a transfer check
+    { path: "app/report.py", correct: false, at: "2026-12-02T00:00:00Z" }, // transfer-eligible but failed
+    { path: "app/worker.py", correct: true, at: "2026-12-03T00:00:00Z" }, // transfer-eligible and passed
+  ];
+  const passing = findPassingTransferChecks(skill, attempts, graph, []);
+  assert.deepEqual(passing.map((attempt) => attempt.path), ["app/worker.py"]);
+
+  // Below threshold: never gated, whatever the attempt history looks like.
+  const belowThreshold = decideMasteryPromotionOnTransfer(false, skill, [], graph, []);
+  assert.equal(belowThreshold.status, "below-threshold");
+  assert.equal(belowThreshold.promote, false);
+
+  // Threshold crossed, but no passing transfer check on record: blocked, not promoted.
+  const blocked = decideMasteryPromotionOnTransfer(true, skill, [attempts[1]], graph, []);
+  assert.equal(blocked.status, "blocked-pending-transfer-check");
+  assert.equal(blocked.promote, false);
+  assert.match(blocked.reason, /no passing attempt/);
+
+  // Threshold crossed and a passing transfer check exists: confirmed.
+  const confirmed = decideMasteryPromotionOnTransfer(true, skill, attempts, graph, []);
+  assert.equal(confirmed.status, "confirmed");
+  assert.equal(confirmed.promote, true);
+  assert.equal(confirmed.transferCheck.path, "app/worker.py");
+});
+
+test("a transfer-mastery-gate decision is preserved through the real activity log", async (context) => {
+  const graph = {
+    nodes: [
+      { id: "file:app/queue.py", kind: "file", key: "app/queue.py" },
+      { id: "file:app/worker.py", kind: "file", key: "app/worker.py" },
+    ],
+    edges: [{ from: "file:app/worker.py", to: "file:app/queue.py", kind: "imports" }],
+  };
+  const skill = { id: "skill-queue", anchors: [{ path: "app/queue.py", line: 1, symbol: "enqueue" }] };
+  const attempts = [{ path: "app/worker.py", correct: true, at: "2026-12-03T00:00:00Z" }];
+  const decision = decideMasteryPromotionOnTransfer(true, skill, attempts, graph, []);
+
+  const workspace = await mkdtemp(path.join(os.tmpdir(), "transfer-gate-"));
+  context.after(() => rm(workspace, { recursive: true, force: true }));
+  await recordTransferGateDecision(workspace, "repo-transfer-gate", skill.id, decision);
+  const logged = await readEvents(workspace, "repo-transfer-gate");
+  assert.equal(logged[0].kind, "transfer-mastery-gate");
+  assert.equal(logged[0].skillId, "skill-queue");
+  assert.equal(logged[0].status, "confirmed");
+  assert.equal(logged[0].promote, true);
+  assert.equal(logged[0].transferCheckPath, "app/worker.py");
 });
