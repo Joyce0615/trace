@@ -113,6 +113,7 @@ import { CONTRIBUTION_KINDS, LEARNER_CONTRIBUTION_VERSION, buildContributionRece
 import { PRODUCTIVE_STRUGGLE_VERSION, auditStruggleSessions, evaluateHelpTiming, nextStruggleAction, recordStruggleAudit, struggleWindow } from "../electron/productive-struggle-policy.mjs";
 import { MINIMUM_FIELDS, PROFILE_KINDS, VULNERABLE_PROFILE_VERSION, cohortExportRefusal, defaultsForProfile, invalidateAfterWithdrawal, minimizeRecord, recordWithdrawal } from "../electron/vulnerable-profile-minimization.mjs";
 import { MIN_PREDICTION_CHARS, PREDICTION_BEFORE_REVEAL_VERSION, gateExplanationReveal, predictionRevealKey, recordPredictionBeforeReveal, revealExplanationIfPredicted, validatePrediction } from "../electron/prediction-before-reveal.mjs";
+import { ERROR_REFUTATION_VERSION, buildRefutationExercise, gradeRefutation, publicRefutationExercise, recordRefutationOutcome } from "../electron/error-refutation.mjs";
 import { DEPLOYMENT_READINESS_VERSION, REQUIREMENTS, evaluateDeploymentReadiness, gateEfficacyClaim, recordDeploymentGate } from "../electron/deployment-readiness-gate.mjs";
 import { CALIPER_CONTEXT, CALIPER_EXPORT_VERSION, EXPORTABLE_KINDS, OUTPUT_FIELDS, exportBatch, exportRefusal, pseudonymize, recordExport, toCaliperEvent } from "../electron/caliper-export.mjs";
 import { addEvidence, completeDiagnostic, recommend } from "../src/learning.ts";
@@ -15934,6 +15935,77 @@ test("an AI explanation is only revealed once a real prediction for that questio
   assert.equal(logged[0].questionId, "q1");
   assert.equal(logged[0].satisfiedBy, "p1");
   assert.equal(logged[0].allowed, true);
+});
+
+test("an error-refutation exercise requires naming the intentionally wrong explanation and citing real source evidence", async (context) => {
+  assert.equal(ERROR_REFUTATION_VERSION, 1);
+
+  const repository = { files: [{ path: "app/core.py" }, { path: "app/runner.py" }] };
+
+  // Construction is rejected without exactly one wrong explanation.
+  const noneWrong = buildRefutationExercise("ex-1", [{ id: "a", text: "it returns 3", correct: true }, { id: "b", text: "it returns 4", correct: true }]);
+  assert.equal(noneWrong.available, false);
+  assert.match(noneWrong.reason, /exactly one/);
+
+  const twoWrong = buildRefutationExercise("ex-1", [
+    { id: "a", text: "it returns 3", correct: true },
+    { id: "b", text: "it returns 4", correct: false, reason: "wrong return value" },
+    { id: "c", text: "it never runs", correct: false, reason: "it does run" },
+  ]);
+  assert.equal(twoWrong.available, false);
+
+  const badFlag = buildRefutationExercise("ex-1", [{ id: "a", text: "x", correct: true }, { id: "b", text: "y", correct: "maybe" }]);
+  assert.equal(badFlag.available, false);
+  assert.match(badFlag.reason, /correct: true or correct: false/);
+
+  // A well-formed exercise builds, and the public view hides which one is wrong and why.
+  const exercise = buildRefutationExercise("ex-1", [
+    { id: "a", text: "`add` is called from app/runner.py:4 and returns the sum of its two arguments.", correct: true },
+    { id: "b", text: "`add` never actually runs; the import alone produces the result.", correct: false, reason: "the import does not execute add; the call site does" },
+    { id: "c", text: "The call site passes two integer arguments to `add`.", correct: true },
+  ]);
+  assert.equal(exercise.available, true);
+  assert.equal(exercise.wrongId, "b");
+  assert.match(exercise.wrongReason, /import does not execute/);
+
+  const publicView = publicRefutationExercise(exercise);
+  assert.equal(publicView.wrongId, undefined);
+  assert.equal(publicView.wrongReason, undefined);
+  assert.equal(publicView.explanations.length, 3);
+
+  // Naming the right explanation but with no valid citation does not pass.
+  const noCitation = gradeRefutation(exercise, { identifiedId: "b", citationText: "it just doesn't run" }, repository);
+  assert.equal(noCitation.passed, false);
+  assert.equal(noCitation.identifiedCorrectly, true);
+  assert.equal(noCitation.citesEvidence, false);
+  assert.match(noCitation.reason, /cited no repository evidence/);
+
+  // A citation to a file this repository does not contain does not count as evidence.
+  const unknownFileCitation = gradeRefutation(exercise, { identifiedId: "b", citationText: "see app/missing.py:9" }, repository);
+  assert.equal(unknownFileCitation.passed, false);
+  assert.equal(unknownFileCitation.citesEvidence, false);
+
+  // Citing evidence for the wrong explanation does not pass either.
+  const wrongTarget = gradeRefutation(exercise, { identifiedId: "a", citationText: "see app/runner.py:4" }, repository);
+  assert.equal(wrongTarget.passed, false);
+  assert.equal(wrongTarget.identifiedCorrectly, false);
+  assert.match(wrongTarget.reason, /did not identify/);
+
+  // Naming the right explanation with a real citation passes, and reveals the reason only now.
+  const passing = gradeRefutation(exercise, { identifiedId: "b", citationText: "see app/runner.py:4, the actual call site." }, repository);
+  assert.equal(passing.passed, true);
+  assert.equal(passing.identifiedCorrectly, true);
+  assert.equal(passing.citesEvidence, true);
+  assert.match(passing.wrongReason, /import does not execute/);
+  assert.equal(passing.reason, null);
+
+  const workspace = await mkdtemp(path.join(os.tmpdir(), "refutation-"));
+  context.after(() => rm(workspace, { recursive: true, force: true }));
+  await recordRefutationOutcome(workspace, "repo-refutation", exercise.id, passing);
+  const logged = await readEvents(workspace, "repo-refutation");
+  assert.equal(logged[0].kind, "error-refutation");
+  assert.equal(logged[0].exerciseId, "ex-1");
+  assert.equal(logged[0].passed, true);
 });
 
 test("deployment readiness withholds educational-efficacy claims until goals, a no-AI alternative, teacher oversight, bias/age review, and a penalty-free opt-out are all on record", async (context) => {
