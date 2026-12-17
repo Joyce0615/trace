@@ -115,6 +115,7 @@ import { MINIMUM_FIELDS, PROFILE_KINDS, VULNERABLE_PROFILE_VERSION, cohortExport
 import { MIN_PREDICTION_CHARS, PREDICTION_BEFORE_REVEAL_VERSION, gateExplanationReveal, predictionRevealKey, recordPredictionBeforeReveal, revealExplanationIfPredicted, validatePrediction } from "../electron/prediction-before-reveal.mjs";
 import { ERROR_REFUTATION_VERSION, buildRefutationExercise, gradeRefutation, publicRefutationExercise, recordRefutationOutcome } from "../electron/error-refutation.mjs";
 import { TRANSFER_MASTERY_GATE_VERSION, decideMasteryPromotionOnTransfer, findPassingTransferChecks, isTransferCheck, recordTransferGateDecision } from "../electron/transfer-mastery-gate.mjs";
+import { COGNITIVE_OFFLOAD_BUDGET_VERSION, DEFAULT_BUDGET, buildUnaidedTask, decideGenerationBudget, evaluateUnaidedTaskCompletion, recordGenerationBudgetDecision, trackGenerationStreak } from "../electron/cognitive-offload-budget.mjs";
 import { DEPLOYMENT_READINESS_VERSION, REQUIREMENTS, evaluateDeploymentReadiness, gateEfficacyClaim, recordDeploymentGate } from "../electron/deployment-readiness-gate.mjs";
 import { CALIPER_CONTEXT, CALIPER_EXPORT_VERSION, EXPORTABLE_KINDS, OUTPUT_FIELDS, exportBatch, exportRefusal, pseudonymize, recordExport, toCaliperEvent } from "../electron/caliper-export.mjs";
 import { addEvidence, completeDiagnostic, recommend } from "../src/learning.ts";
@@ -16186,4 +16187,72 @@ test("a transfer-mastery-gate decision is preserved through the real activity lo
   assert.equal(logged[0].status, "confirmed");
   assert.equal(logged[0].promote, true);
   assert.equal(logged[0].transferCheckPath, "app/worker.py");
+});
+
+test("repeated code generation trips a cognitive-offloading budget requiring a short unaided task, with an accessibility override that changes modality only", async (context) => {
+  assert.equal(COGNITIVE_OFFLOAD_BUDGET_VERSION, 1);
+  assert.equal(DEFAULT_BUDGET, 4);
+
+  const underBudget = [
+    { kind: "code-generation" },
+    { kind: "code-generation" },
+    { kind: "lookup" }, // unrelated activity does not reset the streak
+    { kind: "code-generation" },
+  ];
+  assert.deepEqual(trackGenerationStreak(underBudget), { version: COGNITIVE_OFFLOAD_BUDGET_VERSION, streak: 3, peak: 3 });
+  assert.equal(decideGenerationBudget(underBudget).withheld, false);
+
+  const atBudget = [
+    { kind: "code-generation" },
+    { kind: "code-generation" },
+    { kind: "code-generation" },
+    { kind: "code-generation" },
+  ];
+  const withheldDecision = decideGenerationBudget(atBudget);
+  assert.equal(withheldDecision.withheld, true);
+  assert.equal(withheldDecision.streak, 4);
+  assert.match(withheldDecision.reason, /4 code-generation requests in a row/);
+
+  // A completed unaided task resets the streak; a merely offered-but-not-completed one does not.
+  const resetBySuccess = [...atBudget, { kind: "unaided-task", completed: true }, { kind: "code-generation" }];
+  assert.equal(trackGenerationStreak(resetBySuccess).streak, 1);
+  const notResetByOffer = [...atBudget, { kind: "unaided-task", completed: false }, { kind: "code-generation" }];
+  assert.equal(trackGenerationStreak(notResetByOffer).streak, 5);
+
+  // No task is built when the budget is not exceeded.
+  const noTask = buildUnaidedTask(decideGenerationBudget(underBudget));
+  assert.equal(noTask.available, false);
+
+  // Default (no override): a written task with a real word-count bar.
+  const writtenTask = buildUnaidedTask(withheldDecision);
+  assert.equal(writtenTask.available, true);
+  assert.equal(writtenTask.modality, "written");
+  assert.equal(writtenTask.minWords, 15);
+
+  // Accessibility override: same requirement, verbal modality, no written word count.
+  const verbalTask = buildUnaidedTask(withheldDecision, { accessibilityOverride: true });
+  assert.equal(verbalTask.available, true);
+  assert.equal(verbalTask.modality, "verbal");
+  assert.equal(verbalTask.minWords, null);
+  // Nothing else about the task's substance changes with the override.
+  assert.equal(verbalTask.prompt, writtenTask.prompt);
+
+  // A written submission below the word count does not satisfy it.
+  const tooShort = evaluateUnaidedTaskCompletion(writtenTask, { text: "it adds two numbers" });
+  assert.equal(tooShort.completed, false);
+  assert.match(tooShort.reason, /at least 15 words/);
+  const longEnough = evaluateUnaidedTaskCompletion(writtenTask, { text: "it validates the queue is non-empty, dequeues the head element, logs the operation, and returns the dequeued value to the caller" });
+  assert.equal(longEnough.completed, true);
+
+  // A verbal submission only needs a non-empty transcript — the override's accommodation.
+  assert.equal(evaluateUnaidedTaskCompletion(verbalTask, { transcript: "" }).completed, false);
+  assert.equal(evaluateUnaidedTaskCompletion(verbalTask, { transcript: "it dequeues the head element" }).completed, true);
+
+  const workspace = await mkdtemp(path.join(os.tmpdir(), "offload-budget-"));
+  context.after(() => rm(workspace, { recursive: true, force: true }));
+  await recordGenerationBudgetDecision(workspace, "repo-offload-budget", withheldDecision);
+  const logged = await readEvents(workspace, "repo-offload-budget");
+  assert.equal(logged[0].kind, "cognitive-offload-budget");
+  assert.equal(logged[0].streak, 4);
+  assert.equal(logged[0].withheld, true);
 });
