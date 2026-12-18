@@ -116,6 +116,7 @@ import { MIN_PREDICTION_CHARS, PREDICTION_BEFORE_REVEAL_VERSION, gateExplanation
 import { ERROR_REFUTATION_VERSION, buildRefutationExercise, gradeRefutation, publicRefutationExercise, recordRefutationOutcome } from "../electron/error-refutation.mjs";
 import { TRANSFER_MASTERY_GATE_VERSION, decideMasteryPromotionOnTransfer, findPassingTransferChecks, isTransferCheck, recordTransferGateDecision } from "../electron/transfer-mastery-gate.mjs";
 import { COGNITIVE_OFFLOAD_BUDGET_VERSION, DEFAULT_BUDGET, buildUnaidedTask, decideGenerationBudget, evaluateUnaidedTaskCompletion, recordGenerationBudgetDecision, trackGenerationStreak } from "../electron/cognitive-offload-budget.mjs";
+import { HELP_ESCALATION_STAGES, HELP_ESCALATION_VERSION, escalationState, fullSolutionUnlocked, recordHelpEscalation, requestNextHelpStage } from "../electron/help-escalation-ladder.mjs";
 import { DEPLOYMENT_READINESS_VERSION, REQUIREMENTS, evaluateDeploymentReadiness, gateEfficacyClaim, recordDeploymentGate } from "../electron/deployment-readiness-gate.mjs";
 import { CALIPER_CONTEXT, CALIPER_EXPORT_VERSION, EXPORTABLE_KINDS, OUTPUT_FIELDS, exportBatch, exportRefusal, pseudonymize, recordExport, toCaliperEvent } from "../electron/caliper-export.mjs";
 import { addEvidence, completeDiagnostic, recommend } from "../src/learning.ts";
@@ -16255,4 +16256,71 @@ test("repeated code generation trips a cognitive-offloading budget requiring a s
   assert.equal(logged[0].kind, "cognitive-offload-budget");
   assert.equal(logged[0].streak, 4);
   assert.equal(logged[0].withheld, true);
+});
+
+test("the help-escalation ladder offers hint, concept, and partial-code in order before a full solution unlocks, and never allows skipping", async (context) => {
+  assert.equal(HELP_ESCALATION_VERSION, 1);
+  assert.deepEqual(HELP_ESCALATION_STAGES, ["hint", "concept", "partial-code", "full-solution"]);
+
+  // Nothing requested yet: hint is the only next stage.
+  const fresh = escalationState([]);
+  assert.deepEqual(fresh.taken, []);
+  assert.equal(fresh.next, "hint");
+  assert.equal(fresh.complete, false);
+
+  // Cannot skip straight to concept, partial-code, or full-solution.
+  assert.equal(requestNextHelpStage([], "concept").allowed, false);
+  assert.match(requestNextHelpStage([], "concept").reason, /not next/);
+  assert.equal(requestNextHelpStage([], "partial-code").allowed, false);
+  assert.equal(requestNextHelpStage([], "full-solution").allowed, false);
+  assert.equal(fullSolutionUnlocked([]), false);
+
+  // An unknown stage name is rejected outright.
+  assert.equal(requestNextHelpStage([], "give-up").allowed, false);
+  assert.match(requestNextHelpStage([], "give-up").reason, /unknown help stage/);
+
+  // Hint is requestable first, and only once.
+  const hintDecision = requestNextHelpStage([], "hint");
+  assert.equal(hintDecision.allowed, true);
+  assert.equal(hintDecision.stage, "hint");
+  assert.equal(requestNextHelpStage(["hint"], "hint").allowed, false);
+  assert.match(requestNextHelpStage(["hint"], "hint").reason, /already released/);
+
+  // After hint, concept is next; partial-code and full-solution are still blocked.
+  assert.equal(requestNextHelpStage(["hint"], "concept").allowed, true);
+  assert.equal(requestNextHelpStage(["hint"], "partial-code").allowed, false);
+  assert.equal(fullSolutionUnlocked(["hint"]), false);
+
+  // After hint + concept, partial-code is next; full-solution is still blocked.
+  assert.equal(requestNextHelpStage(["hint", "concept"], "partial-code").allowed, true);
+  assert.equal(requestNextHelpStage(["hint", "concept"], "full-solution").allowed, false);
+  assert.equal(fullSolutionUnlocked(["hint", "concept"]), false);
+
+  // Only after all three earlier stages does full-solution unlock.
+  const allThree = ["hint", "concept", "partial-code"];
+  assert.equal(fullSolutionUnlocked(allThree), true);
+  const finalDecision = requestNextHelpStage(allThree, "full-solution");
+  assert.equal(finalDecision.allowed, true);
+  assert.equal(finalDecision.stage, "full-solution");
+
+  // The escalation state reports completeness once every stage is taken.
+  const complete = escalationState([...allThree, "full-solution"]);
+  assert.deepEqual(complete.taken, ["hint", "concept", "partial-code", "full-solution"]);
+  assert.equal(complete.next, null);
+  assert.equal(complete.complete, true);
+
+  // Duplicate or out-of-order entries in the requested log are deduplicated,
+  // not trusted to grant an earlier stage twice.
+  const messy = escalationState(["hint", "hint", "concept"]);
+  assert.deepEqual(messy.taken, ["hint", "concept"]);
+  assert.equal(messy.next, "partial-code");
+
+  const workspace = await mkdtemp(path.join(os.tmpdir(), "help-escalation-"));
+  context.after(() => rm(workspace, { recursive: true, force: true }));
+  await recordHelpEscalation(workspace, "repo-help-escalation", "task-1", finalDecision);
+  const logged = await readEvents(workspace, "repo-help-escalation");
+  assert.equal(logged[0].kind, "help-escalation");
+  assert.equal(logged[0].taskId, "task-1");
+  assert.equal(logged[0].stage, "full-solution");
+  assert.equal(logged[0].allowed, true);
 });
