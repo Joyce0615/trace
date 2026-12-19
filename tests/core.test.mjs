@@ -117,6 +117,7 @@ import { ERROR_REFUTATION_VERSION, buildRefutationExercise, gradeRefutation, pub
 import { TRANSFER_MASTERY_GATE_VERSION, decideMasteryPromotionOnTransfer, findPassingTransferChecks, isTransferCheck, recordTransferGateDecision } from "../electron/transfer-mastery-gate.mjs";
 import { COGNITIVE_OFFLOAD_BUDGET_VERSION, DEFAULT_BUDGET, buildUnaidedTask, decideGenerationBudget, evaluateUnaidedTaskCompletion, recordGenerationBudgetDecision, trackGenerationStreak } from "../electron/cognitive-offload-budget.mjs";
 import { HELP_ESCALATION_STAGES, HELP_ESCALATION_VERSION, escalationState, fullSolutionUnlocked, recordHelpEscalation, requestNextHelpStage } from "../electron/help-escalation-ladder.mjs";
+import { TRUST_CALIBRATION_CARD_VERSION, TRUST_SHIFT_EPSILON, buildTrustCalibrationCard, classifyTrustShift, recordTrustCalibrationCard, renderTrustCalibrationCard } from "../electron/trust-calibration-card.mjs";
 import { DEPLOYMENT_READINESS_VERSION, REQUIREMENTS, evaluateDeploymentReadiness, gateEfficacyClaim, recordDeploymentGate } from "../electron/deployment-readiness-gate.mjs";
 import { CALIPER_CONTEXT, CALIPER_EXPORT_VERSION, EXPORTABLE_KINDS, OUTPUT_FIELDS, exportBatch, exportRefusal, pseudonymize, recordExport, toCaliperEvent } from "../electron/caliper-export.mjs";
 import { addEvidence, completeDiagnostic, recommend } from "../src/learning.ts";
@@ -16323,4 +16324,75 @@ test("the help-escalation ladder offers hint, concept, and partial-code in order
   assert.equal(logged[0].taskId, "task-1");
   assert.equal(logged[0].stage, "full-solution");
   assert.equal(logged[0].allowed, true);
+});
+
+test("the AI trust-calibration card compares pre- and post-reveal trust against observed correctness, distinguishing overtrust from undertrust", async (context) => {
+  assert.equal(TRUST_CALIBRATION_CARD_VERSION, 1);
+  assert.equal(TRUST_SHIFT_EPSILON, 0.05);
+
+  // Appropriate increase: trust rises after a correct answer.
+  const increased = classifyTrustShift({ preTrust: 0.3, postTrust: 0.8, correct: true });
+  assert.equal(increased.shift, "appropriately-increased");
+  assert.equal(increased.delta, 0.5);
+
+  // Appropriate decrease: trust falls after a wrong answer.
+  const decreased = classifyTrustShift({ preTrust: 0.8, postTrust: 0.2, correct: false });
+  assert.equal(decreased.shift, "appropriately-decreased");
+
+  // Overtrust: trust stays high (unchanged) even though the answer was wrong — automation bias.
+  const overtrust = classifyTrustShift({ preTrust: 0.9, postTrust: 0.9, correct: false });
+  assert.equal(overtrust.shift, "overtrust-unchanged");
+
+  // Undertrust: trust stays low (unchanged) even though the answer was correct.
+  const undertrust = classifyTrustShift({ preTrust: 0.2, postTrust: 0.2, correct: true });
+  assert.equal(undertrust.shift, "undertrust-unchanged");
+
+  // Miscalibrated shift: trust moves the wrong direction entirely.
+  const wrongDirection = classifyTrustShift({ preTrust: 0.9, postTrust: 0.3, correct: true });
+  assert.equal(wrongDirection.shift, "miscalibrated-shift");
+  assert.match(wrongDirection.reason, /decreased after a correct answer/);
+  const wrongDirection2 = classifyTrustShift({ preTrust: 0.2, postTrust: 0.8, correct: false });
+  assert.equal(wrongDirection2.shift, "miscalibrated-shift");
+  assert.match(wrongDirection2.reason, /increased after an incorrect answer/);
+
+  // Invalid inputs are honestly refused, not silently coerced.
+  assert.equal(classifyTrustShift({ preTrust: 1.5, postTrust: 0.5, correct: true }).shift, null);
+  assert.equal(classifyTrustShift({ preTrust: 0.5, postTrust: 0.5, correct: "yes" }).shift, null);
+
+  // A tiny shift below the epsilon counts as unchanged, not a real movement.
+  const tiny = classifyTrustShift({ preTrust: 0.5, postTrust: 0.52, correct: false });
+  assert.equal(tiny.shift, "overtrust-unchanged");
+
+  const records = [
+    { preTrust: 0.3, postTrust: 0.8, correct: true }, // appropriately-increased
+    { preTrust: 0.8, postTrust: 0.2, correct: false }, // appropriately-decreased
+    { preTrust: 0.9, postTrust: 0.9, correct: false }, // overtrust-unchanged
+    { preTrust: 0.2, postTrust: 0.2, correct: true }, // undertrust-unchanged
+    { preTrust: 0.9, postTrust: 0.9, correct: false }, // overtrust-unchanged
+  ];
+  const card = buildTrustCalibrationCard(records);
+  assert.equal(card.samples, 5);
+  assert.equal(card.appropriatelyIncreased, 1);
+  assert.equal(card.appropriatelyDecreased, 1);
+  assert.equal(card.overtrustUnchanged, 2);
+  assert.equal(card.undertrustUnchanged, 1);
+  assert.equal(card.miscalibratedShift, 0);
+  assert.ok(Number.isFinite(card.postRevealBrier) || card.postRevealBrier === null);
+
+  const rendered = renderTrustCalibrationCard(card);
+  assert.match(rendered, /Samples: 5/);
+  assert.match(rendered, /Overtrust \(unchanged after wrong answer\): 2/);
+  assert.match(rendered, /Undertrust \(unchanged after correct answer\): 1/);
+
+  const empty = buildTrustCalibrationCard([]);
+  assert.equal(empty.samples, 0);
+  assert.match(renderTrustCalibrationCard(empty), /No trust-calibration data yet/);
+
+  const workspace = await mkdtemp(path.join(os.tmpdir(), "trust-calibration-"));
+  context.after(() => rm(workspace, { recursive: true, force: true }));
+  await recordTrustCalibrationCard(workspace, "repo-trust-calibration", card);
+  const logged = await readEvents(workspace, "repo-trust-calibration");
+  assert.equal(logged[0].kind, "trust-calibration-card");
+  assert.equal(logged[0].samples, 5);
+  assert.equal(logged[0].overtrustUnchanged, 2);
 });
