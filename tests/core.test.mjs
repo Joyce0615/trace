@@ -118,6 +118,7 @@ import { TRANSFER_MASTERY_GATE_VERSION, decideMasteryPromotionOnTransfer, findPa
 import { COGNITIVE_OFFLOAD_BUDGET_VERSION, DEFAULT_BUDGET, buildUnaidedTask, decideGenerationBudget, evaluateUnaidedTaskCompletion, recordGenerationBudgetDecision, trackGenerationStreak } from "../electron/cognitive-offload-budget.mjs";
 import { HELP_ESCALATION_STAGES, HELP_ESCALATION_VERSION, escalationState, fullSolutionUnlocked, recordHelpEscalation, requestNextHelpStage } from "../electron/help-escalation-ladder.mjs";
 import { TRUST_CALIBRATION_CARD_VERSION, TRUST_SHIFT_EPSILON, buildTrustCalibrationCard, classifyTrustShift, recordTrustCalibrationCard, renderTrustCalibrationCard } from "../electron/trust-calibration-card.mjs";
+import { DIVERSE_EVIDENCE_VERSION, EVIDENCE_DIMENSIONS, classifyEvidenceDimension, decideEvidenceDiversity, gateMasteryOnEvidenceDiversity, recordEvidenceDiversityDecision } from "../electron/diverse-evidence-gate.mjs";
 import { DEPLOYMENT_READINESS_VERSION, REQUIREMENTS, evaluateDeploymentReadiness, gateEfficacyClaim, recordDeploymentGate } from "../electron/deployment-readiness-gate.mjs";
 import { CALIPER_CONTEXT, CALIPER_EXPORT_VERSION, EXPORTABLE_KINDS, OUTPUT_FIELDS, exportBatch, exportRefusal, pseudonymize, recordExport, toCaliperEvent } from "../electron/caliper-export.mjs";
 import { addEvidence, completeDiagnostic, recommend } from "../src/learning.ts";
@@ -16395,4 +16396,72 @@ test("the AI trust-calibration card compares pre- and post-reveal trust against 
   assert.equal(logged[0].kind, "trust-calibration-card");
   assert.equal(logged[0].samples, 5);
   assert.equal(logged[0].overtrustUnchanged, 2);
+});
+
+test("mastery evidence is only accepted once a passing source-grounded item and a passing test-grounded item are both independently present", async (context) => {
+  assert.equal(DIVERSE_EVIDENCE_VERSION, 1);
+  assert.deepEqual(EVIDENCE_DIMENSIONS, ["source", "test"]);
+
+  assert.deepEqual(classifyEvidenceDimension({ source: "explanation-grader" }), ["source"]);
+  assert.deepEqual(classifyEvidenceDimension({ source: "executable-quiz" }), ["test"]);
+  assert.deepEqual(classifyEvidenceDimension({ source: "unknown-module" }), []);
+  assert.deepEqual(classifyEvidenceDimension(null), []);
+
+  // Ten passing source-grounded items alone do not satisfy diversity.
+  const allSource = Array.from({ length: 10 }, (_, index) => ({ source: "explanation-grader", correct: true, id: `s${index}` }));
+  const sourceOnly = decideEvidenceDiversity(allSource);
+  assert.equal(sourceOnly.satisfied, false);
+  assert.equal(sourceOnly.hasSource, true);
+  assert.equal(sourceOnly.hasTest, false);
+  assert.deepEqual(sourceOnly.missing, ["test"]);
+  assert.match(sourceOnly.reason, /missing: test/);
+
+  // All test-grounded items alone also fail, symmetrically.
+  const allTest = Array.from({ length: 5 }, (_, index) => ({ source: "executable-quiz", correct: true, id: `t${index}` }));
+  const testOnly = decideEvidenceDiversity(allTest);
+  assert.equal(testOnly.satisfied, false);
+  assert.deepEqual(testOnly.missing, ["source"]);
+
+  // A failing attempt of the missing kind does not count.
+  const failingTest = [...allSource, { source: "executable-quiz", correct: false, id: "failed-quiz" }];
+  assert.equal(decideEvidenceDiversity(failingTest).satisfied, false);
+
+  // One passing item of each kind, among many irrelevant/failing ones, satisfies it.
+  const diverse = [
+    { source: "explanation-grader", correct: true, id: "exp1" },
+    { source: "unknown-module", correct: true, id: "noise" },
+    { source: "executable-quiz", correct: false, id: "failed" },
+    { source: "executable-quiz", correct: true, id: "quiz1" },
+  ];
+  const satisfied = decideEvidenceDiversity(diverse);
+  assert.equal(satisfied.satisfied, true);
+  assert.equal(satisfied.hasSource, true);
+  assert.equal(satisfied.hasTest, true);
+  assert.deepEqual(satisfied.missing, []);
+  assert.equal(satisfied.reason, null);
+
+  // Below threshold: never gated at all, whatever the evidence looks like.
+  const belowThreshold = gateMasteryOnEvidenceDiversity(false, []);
+  assert.equal(belowThreshold.status, "below-threshold");
+  assert.equal(belowThreshold.promote, false);
+
+  // Threshold crossed, diversity missing: blocked.
+  const blocked = gateMasteryOnEvidenceDiversity(true, allSource);
+  assert.equal(blocked.status, "blocked-pending-diverse-evidence");
+  assert.equal(blocked.promote, false);
+
+  // Threshold crossed, diversity satisfied: confirmed.
+  const confirmed = gateMasteryOnEvidenceDiversity(true, diverse);
+  assert.equal(confirmed.status, "confirmed");
+  assert.equal(confirmed.promote, true);
+
+  const workspace = await mkdtemp(path.join(os.tmpdir(), "evidence-diversity-"));
+  context.after(() => rm(workspace, { recursive: true, force: true }));
+  await recordEvidenceDiversityDecision(workspace, "repo-evidence-diversity", "skill-x", confirmed);
+  const logged = await readEvents(workspace, "repo-evidence-diversity");
+  assert.equal(logged[0].kind, "evidence-diversity-gate");
+  assert.equal(logged[0].skillId, "skill-x");
+  assert.equal(logged[0].status, "confirmed");
+  assert.equal(logged[0].hasSource, true);
+  assert.equal(logged[0].hasTest, true);
 });
