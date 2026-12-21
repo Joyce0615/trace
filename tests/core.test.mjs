@@ -119,6 +119,7 @@ import { COGNITIVE_OFFLOAD_BUDGET_VERSION, DEFAULT_BUDGET, buildUnaidedTask, dec
 import { HELP_ESCALATION_STAGES, HELP_ESCALATION_VERSION, escalationState, fullSolutionUnlocked, recordHelpEscalation, requestNextHelpStage } from "../electron/help-escalation-ladder.mjs";
 import { TRUST_CALIBRATION_CARD_VERSION, TRUST_SHIFT_EPSILON, buildTrustCalibrationCard, classifyTrustShift, recordTrustCalibrationCard, renderTrustCalibrationCard } from "../electron/trust-calibration-card.mjs";
 import { DIVERSE_EVIDENCE_VERSION, EVIDENCE_DIMENSIONS, classifyEvidenceDimension, decideEvidenceDiversity, gateMasteryOnEvidenceDiversity, recordEvidenceDiversityDecision } from "../electron/diverse-evidence-gate.mjs";
+import { TELEMETRY_WITHDRAWAL_VERSION, classifyDerivedFeature, purgeOnWithdrawal, recordWithdrawalOutcome, withdrawTelemetryAndDerivedFeatures } from "../electron/telemetry-withdrawal.mjs";
 import { DEPLOYMENT_READINESS_VERSION, REQUIREMENTS, evaluateDeploymentReadiness, gateEfficacyClaim, recordDeploymentGate } from "../electron/deployment-readiness-gate.mjs";
 import { CALIPER_CONTEXT, CALIPER_EXPORT_VERSION, EXPORTABLE_KINDS, OUTPUT_FIELDS, exportBatch, exportRefusal, pseudonymize, recordExport, toCaliperEvent } from "../electron/caliper-export.mjs";
 import { addEvidence, completeDiagnostic, recommend } from "../src/learning.ts";
@@ -16464,4 +16465,61 @@ test("mastery evidence is only accepted once a passing source-grounded item and 
   assert.equal(logged[0].status, "confirmed");
   assert.equal(logged[0].hasSource, true);
   assert.equal(logged[0].hasTest, true);
+});
+
+test("withdrawal purges learner-level telemetry and derived features but retains aggregates that clear the cohort floor", async (context) => {
+  assert.equal(TELEMETRY_WITHDRAWAL_VERSION, 1);
+
+  // A learner-level artifact is always purged, regardless of its own label.
+  const learnerLevel = classifyDerivedFeature({ id: "a1", kind: "learner-level" });
+  assert.equal(learnerLevel.retained, false);
+  assert.match(learnerLevel.reason, /always purged/);
+
+  // An artifact with no declared kind at all defaults to purged, not kept.
+  const undeclared = classifyDerivedFeature({ id: "a2" });
+  assert.equal(undeclared.retained, false);
+
+  // An "aggregate" below the cohort floor is not anonymous enough to keep.
+  const smallAggregate = classifyDerivedFeature({ id: "a3", kind: "aggregate", contributors: 3 });
+  assert.equal(smallAggregate.retained, false);
+  assert.match(smallAggregate.reason, /3 contributors, below the 5 floor/);
+
+  // An aggregate at or above the floor is retained.
+  const bigAggregate = classifyDerivedFeature({ id: "a4", kind: "aggregate", contributors: 5 });
+  assert.equal(bigAggregate.retained, true);
+  assert.equal(bigAggregate.reason, null);
+
+  const artifacts = [
+    { id: "learner-summary-1", kind: "learner-level" },
+    { id: "cohort-small", kind: "aggregate", contributors: 2 },
+    { id: "cohort-big", kind: "aggregate", contributors: 12 },
+    { id: "undeclared-note", derivedFrom: ["learner-summary-1"] },
+  ];
+  const purgeResult = purgeOnWithdrawal(artifacts);
+  assert.deepEqual(purgeResult.purged.sort(), ["cohort-small", "learner-summary-1", "undeclared-note"]);
+  assert.deepEqual(purgeResult.retained, ["cohort-big"]);
+
+  // A caller-supplied minimum cohort size is honoured, not the hardcoded default.
+  const looserFloor = purgeOnWithdrawal(artifacts, { minimumCohortSize: 2 });
+  assert.ok(looserFloor.retained.includes("cohort-small"));
+
+  // Full withdrawal also forgets the learner's own local telemetry.
+  let telemetryState = createTelemetryState();
+  telemetryState = setTelemetryConsentPure(telemetryState, true, new Date("2026-12-01T00:00:00Z"));
+  telemetryState = recordEvent(telemetryState, "search.performed", { dimensions: { strategy: "fused", hadResults: "yes" } }, new Date("2026-12-02T00:00:00Z")).state;
+  assert.ok(telemetryState.series.length > 0, "a real series was recorded before withdrawal");
+
+  const withdrawal = withdrawTelemetryAndDerivedFeatures(telemetryState, artifacts);
+  assert.equal(withdrawal.telemetryState.series.length, 0);
+  assert.ok(withdrawal.deletedTelemetrySeries > 0);
+  assert.deepEqual(withdrawal.purgedArtifacts.sort(), ["cohort-small", "learner-summary-1", "undeclared-note"]);
+  assert.deepEqual(withdrawal.retainedAggregates, ["cohort-big"]);
+
+  const workspace = await mkdtemp(path.join(os.tmpdir(), "telemetry-withdrawal-"));
+  context.after(() => rm(workspace, { recursive: true, force: true }));
+  await recordWithdrawalOutcome(workspace, "repo-telemetry-withdrawal", withdrawal);
+  const logged = await readEvents(workspace, "repo-telemetry-withdrawal");
+  assert.equal(logged[0].kind, "telemetry-withdrawal");
+  assert.equal(logged[0].purgedArtifacts, 3);
+  assert.equal(logged[0].retainedAggregates, 1);
 });
