@@ -120,6 +120,7 @@ import { HELP_ESCALATION_STAGES, HELP_ESCALATION_VERSION, escalationState, fullS
 import { TRUST_CALIBRATION_CARD_VERSION, TRUST_SHIFT_EPSILON, buildTrustCalibrationCard, classifyTrustShift, recordTrustCalibrationCard, renderTrustCalibrationCard } from "../electron/trust-calibration-card.mjs";
 import { DIVERSE_EVIDENCE_VERSION, EVIDENCE_DIMENSIONS, classifyEvidenceDimension, decideEvidenceDiversity, gateMasteryOnEvidenceDiversity, recordEvidenceDiversityDecision } from "../electron/diverse-evidence-gate.mjs";
 import { TELEMETRY_WITHDRAWAL_VERSION, classifyDerivedFeature, purgeOnWithdrawal, recordWithdrawalOutcome, withdrawTelemetryAndDerivedFeatures } from "../electron/telemetry-withdrawal.mjs";
+import { COHORT_SUPPRESSION_VERSION, filterDashboardRows, filterExportRecords, recordCohortSuppression, suppressSmallCohortCell } from "../electron/cohort-suppression.mjs";
 import { DEPLOYMENT_READINESS_VERSION, REQUIREMENTS, evaluateDeploymentReadiness, gateEfficacyClaim, recordDeploymentGate } from "../electron/deployment-readiness-gate.mjs";
 import { CALIPER_CONTEXT, CALIPER_EXPORT_VERSION, EXPORTABLE_KINDS, OUTPUT_FIELDS, exportBatch, exportRefusal, pseudonymize, recordExport, toCaliperEvent } from "../electron/caliper-export.mjs";
 import { addEvidence, completeDiagnostic, recommend } from "../src/learning.ts";
@@ -16522,4 +16523,57 @@ test("withdrawal purges learner-level telemetry and derived features but retains
   assert.equal(logged[0].kind, "telemetry-withdrawal");
   assert.equal(logged[0].purgedArtifacts, 3);
   assert.equal(logged[0].retainedAggregates, 1);
+});
+
+test("small-cohort analytics are suppressed on both dashboard rows and export records, below the same cohort floor private-cohort-analytics.mjs already uses", async (context) => {
+  assert.equal(COHORT_SUPPRESSION_VERSION, 1);
+
+  // A row with no contributor count at all is conservatively suppressed.
+  const noCount = suppressSmallCohortCell({ skillId: "s1" });
+  assert.equal(noCount.suppressed, true);
+  assert.match(noCount.reason, /no contributor count/);
+
+  // Below the floor: suppressed, with the actual count named.
+  const small = suppressSmallCohortCell({ skillId: "s2", contributors: 3 });
+  assert.equal(small.suppressed, true);
+  assert.match(small.reason, /3 contributor\(s\), below the 5-person floor/);
+
+  // At or above the floor: shown.
+  const big = suppressSmallCohortCell({ skillId: "s3", contributors: 5 });
+  assert.equal(big.suppressed, false);
+  assert.equal(big.reason, null);
+
+  const rows = [
+    { skillId: "small-cohort", contributors: 2, value: 0.9 },
+    { skillId: "big-cohort", contributors: 20, value: 0.6 },
+    { skillId: "no-count" },
+  ];
+  const dashboard = filterDashboardRows(rows);
+  assert.equal(dashboard.surface, "dashboard");
+  assert.deepEqual(dashboard.shown.map((row) => row.skillId), ["big-cohort"]);
+  assert.equal(dashboard.suppressedCount, 2);
+  assert.equal(dashboard.suppressed.find((row) => row.skillId === "small-cohort").value, null);
+  assert.match(dashboard.suppressed.find((row) => row.skillId === "small-cohort").suppressedReason, /below the 5-person floor/);
+
+  // The same floor is applied identically to export records, under their own surface label.
+  const exportRecords = [
+    { eventId: "e1", contributors: 1, value: "3.0" },
+    { eventId: "e2", contributors: 50, value: "2.5" },
+  ];
+  const exportResult = filterExportRecords(exportRecords);
+  assert.equal(exportResult.surface, "export");
+  assert.deepEqual(exportResult.shown.map((row) => row.eventId), ["e2"]);
+  assert.equal(exportResult.suppressedCount, 1);
+
+  // A looser caller-supplied floor is honoured on both surfaces.
+  const looser = filterDashboardRows(rows, { minimumCohortSize: 2 });
+  assert.ok(looser.shown.map((row) => row.skillId).includes("small-cohort"));
+
+  const workspace = await mkdtemp(path.join(os.tmpdir(), "cohort-suppression-"));
+  context.after(() => rm(workspace, { recursive: true, force: true }));
+  await recordCohortSuppression(workspace, "repo-cohort-suppression", dashboard);
+  const logged = await readEvents(workspace, "repo-cohort-suppression");
+  assert.equal(logged[0].kind, "cohort-suppression");
+  assert.equal(logged[0].surface, "dashboard");
+  assert.equal(logged[0].suppressed, 2);
 });
