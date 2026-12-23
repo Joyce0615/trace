@@ -121,6 +121,7 @@ import { TRUST_CALIBRATION_CARD_VERSION, TRUST_SHIFT_EPSILON, buildTrustCalibrat
 import { DIVERSE_EVIDENCE_VERSION, EVIDENCE_DIMENSIONS, classifyEvidenceDimension, decideEvidenceDiversity, gateMasteryOnEvidenceDiversity, recordEvidenceDiversityDecision } from "../electron/diverse-evidence-gate.mjs";
 import { TELEMETRY_WITHDRAWAL_VERSION, classifyDerivedFeature, purgeOnWithdrawal, recordWithdrawalOutcome, withdrawTelemetryAndDerivedFeatures } from "../electron/telemetry-withdrawal.mjs";
 import { COHORT_SUPPRESSION_VERSION, filterDashboardRows, filterExportRecords, recordCohortSuppression, suppressSmallCohortCell } from "../electron/cohort-suppression.mjs";
+import { DEPLOYMENT_CHECKLIST_ITEMS, DEPLOYMENT_CHECKLIST_VERSION, TRAINING_FRESHNESS_DAYS, checkEscalationContact, checkPilotScope, checkPolicyAcknowledgement, checkTrainingFreshness, evaluateDeploymentChecklist, recordDeploymentChecklistDecision } from "../electron/deployment-checklist.mjs";
 import { DEPLOYMENT_READINESS_VERSION, REQUIREMENTS, evaluateDeploymentReadiness, gateEfficacyClaim, recordDeploymentGate } from "../electron/deployment-readiness-gate.mjs";
 import { CALIPER_CONTEXT, CALIPER_EXPORT_VERSION, EXPORTABLE_KINDS, OUTPUT_FIELDS, exportBatch, exportRefusal, pseudonymize, recordExport, toCaliperEvent } from "../electron/caliper-export.mjs";
 import { addEvidence, completeDiagnostic, recommend } from "../src/learning.ts";
@@ -16576,4 +16577,69 @@ test("small-cohort analytics are suppressed on both dashboard rows and export re
   assert.equal(logged[0].kind, "cohort-suppression");
   assert.equal(logged[0].surface, "dashboard");
   assert.equal(logged[0].suppressed, 2);
+});
+
+test("the fail-closed teacher deployment checklist requires training freshness, policy acknowledgement, an escalation contact, and a pilot scope, refusing on any missing field", async (context) => {
+  assert.equal(DEPLOYMENT_CHECKLIST_VERSION, 1);
+  assert.deepEqual(DEPLOYMENT_CHECKLIST_ITEMS, ["training-freshness", "policy-acknowledgement", "escalation-contact", "pilot-scope"]);
+  assert.equal(TRAINING_FRESHNESS_DAYS, 365);
+
+  const now = "2026-12-23T00:00:00Z";
+
+  // Training freshness: missing, stale, future, and fresh.
+  assert.equal(checkTrainingFreshness({}, now).passed, false);
+  assert.match(checkTrainingFreshness({}, now).reason, /no training-completion date/);
+  assert.equal(checkTrainingFreshness({ trainingCompletedAt: "2024-01-01T00:00:00Z" }, now).passed, false);
+  assert.match(checkTrainingFreshness({ trainingCompletedAt: "2024-01-01T00:00:00Z" }, now).reason, /past the 365-day freshness window/);
+  assert.equal(checkTrainingFreshness({ trainingCompletedAt: "2027-01-01T00:00:00Z" }, now).passed, false);
+  assert.equal(checkTrainingFreshness({ trainingCompletedAt: "2026-06-01T00:00:00Z" }, now).passed, true);
+
+  // Policy acknowledgement: missing, stale version, matching version.
+  assert.equal(checkPolicyAcknowledgement({}, "v2").passed, false);
+  assert.equal(checkPolicyAcknowledgement({ policyAcknowledgedVersion: "v1" }, "v2").passed, false);
+  assert.match(checkPolicyAcknowledgement({ policyAcknowledgedVersion: "v1" }, "v2").reason, /does not match current/);
+  assert.equal(checkPolicyAcknowledgement({ policyAcknowledgedVersion: "v2" }, "v2").passed, true);
+
+  // Escalation contact: missing name, missing reachable info, both present.
+  assert.equal(checkEscalationContact({}).passed, false);
+  assert.equal(checkEscalationContact({ escalationContact: { name: "Jamie" } }).passed, false);
+  assert.equal(checkEscalationContact({ escalationContact: { name: "Jamie", email: "jamie@example.com" } }).passed, true);
+  assert.equal(checkEscalationContact({ escalationContact: { name: "Jamie", phone: "555-0100" } }).passed, true);
+
+  // Pilot scope: missing cohort size, missing end date, both present.
+  assert.equal(checkPilotScope({}).passed, false);
+  assert.equal(checkPilotScope({ pilotScope: { cohortSize: 0, endsAt: now } }).passed, false);
+  assert.equal(checkPilotScope({ pilotScope: { cohortSize: 25, endsAt: "not-a-date" } }).passed, false);
+  assert.equal(checkPilotScope({ pilotScope: { cohortSize: 25, endsAt: "2027-06-01T00:00:00Z" } }).passed, true);
+
+  // A fully-complete record passes closed on every check.
+  const completeRecord = {
+    trainingCompletedAt: "2026-06-01T00:00:00Z",
+    policyAcknowledgedVersion: "v2",
+    escalationContact: { name: "Jamie", email: "jamie@example.com" },
+    pilotScope: { cohortSize: 25, endsAt: "2027-06-01T00:00:00Z" },
+  };
+  const ready = evaluateDeploymentChecklist(completeRecord, { now, currentPolicyVersion: "v2" });
+  assert.equal(ready.ready, true);
+  assert.deepEqual(ready.failed, []);
+
+  // A record missing just one field (escalation contact) fails closed overall, not partially.
+  const incompleteRecord = { ...completeRecord, escalationContact: undefined };
+  const notReady = evaluateDeploymentChecklist(incompleteRecord, { now, currentPolicyVersion: "v2" });
+  assert.equal(notReady.ready, false);
+  assert.deepEqual(notReady.failed, ["escalation-contact"]);
+
+  // A completely empty record fails every check, not just one.
+  const emptyResult = evaluateDeploymentChecklist({}, { now, currentPolicyVersion: "v2" });
+  assert.equal(emptyResult.ready, false);
+  assert.deepEqual(emptyResult.failed, DEPLOYMENT_CHECKLIST_ITEMS);
+
+  const workspace = await mkdtemp(path.join(os.tmpdir(), "deployment-checklist-"));
+  context.after(() => rm(workspace, { recursive: true, force: true }));
+  await recordDeploymentChecklistDecision(workspace, "repo-deployment-checklist", "teacher-1", notReady);
+  const logged = await readEvents(workspace, "repo-deployment-checklist");
+  assert.equal(logged[0].kind, "deployment-checklist");
+  assert.equal(logged[0].teacherId, "teacher-1");
+  assert.equal(logged[0].ready, false);
+  assert.deepEqual(logged[0].failed, ["escalation-contact"]);
 });
