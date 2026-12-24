@@ -98,3 +98,26 @@ export function immediateVersusDelayed(events, { delayHours = RECALL_DELAY_HOURS
   const gap = immediateRate.value === null || delayedRate.value === null ? null : Math.round((immediateRate.value - delayedRate.value) * 10000) / 10000;
   return { version: UNAIDED_RECALL_VERSION, immediate: immediateRate, delayed: delayedRate, excludedProbes: excluded, gap };
 }
+
+/** Plan one check per completed assisted activity. The caller owns persistence. */
+export function planDelayedRetentionChecks(activities) {
+  const checks = new Map();
+  for (const activity of activities ?? []) {
+    const completion = Date.parse(activity?.completedAt ?? "");
+    if (activity?.assisted !== true || typeof activity.id !== "string" || !activity.id || !Number.isFinite(completion)) continue;
+    const id = `retention:${activity.id}`;
+    if (checks.has(id)) continue;
+    const task = buildCuedRecallTask(activity.symbol);
+    const due = new Date(completion + RECALL_DELAY_HOURS * HOUR_MS);
+    if (!task.available || !Number.isFinite(due.getTime())) continue;
+    checks.set(id, { id, dueAt: due.toISOString(), task });
+  }
+  return [...checks.values()];
+}
+
+/** Return ready checks when the caller opens the learner's local queue. */
+export function dueRetentionChecks(checks, now, completedIds = []) {
+  const time = Date.parse(now);
+  const done = new Set(completedIds);
+  return checks.filter((check) => !done.has(check.id) && Date.parse(check.dueAt) <= time);
+}
