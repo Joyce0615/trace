@@ -29,7 +29,7 @@ import { runEvaluation } from "./evaluation.mjs";
 import { detectMisconceptions, diagnoseLearner, gradeProbe } from "./misconception.mjs";
 import { applyReview, reviewPlan } from "./spaced-repetition.mjs";
 import { buildExecutableQuiz, gradeSubmission, publicQuiz } from "./executable-quiz.mjs";
-import { buildExplanationTask, gradeExplanation, publicExplanationTask } from "./explanation-grader.mjs";
+import { buildExplanationTask, gradeExplanationWithCurrentSource, publicExplanationTask } from "./explanation-grader.mjs";
 import { buildActivitySet, gradeContrast, gradePrediction, gradeTeachBack, publicActivitySet } from "./activities.mjs";
 import { applyScaffold, buildScaffold, guardResponse, nextHintRung, publicScaffold, registerAnswerSecrets } from "./answer-guard.mjs";
 import { appendEvent, readEvents } from "./activity-log.mjs";
@@ -833,7 +833,9 @@ const ipcHandlers = {
     const repository = openedRepository(request.repository);
     const task = explanationTasks.get(repository.id);
     if (!task || task.id !== request.taskId) throw new Error("That explanation task is not active for this repository.");
-    const grade = gradeExplanation(task, request.explanation, repository);
+    const grade = await gradeExplanationWithCurrentSource(
+      task, request.explanation, repository, (path) => readRepositoryFile(repository.rootPath, path),
+    );
     const hints = hintsTaken.get(`${repository.id}|${task.id}`) ?? { count: 0, penalty: 0 };
     await recordActivity(repository, { kind: "explanation", taskId: task.id, path: task.entry.path, symbol: task.entry.name, correct: grade.score >= 0.65, score: grade.score, hints: hints.count, hintPenalty: hints.penalty });
     return grade;

@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+
 /**
  * Grading code explanations against traced behavior.
  *
@@ -121,6 +123,44 @@ export function checkCitations(text, repository) {
   return citations;
 }
 
+/** Grade with evidence read from the local repository through the caller's reader. */
+export async function gradeExplanationWithCurrentSource(task, submission, repository, readSource) {
+  const citations = checkCitations(submission, repository);
+  const fingerprints = new Map((repository?.files ?? []).map((file) => [file.path, file.blobId]));
+  const checked = new Map();
+  for (const citation of citations) {
+    if (!citation.valid) continue;
+    const path = citation.path;
+    if (!checked.has(path) && checked.size < 30) {
+      const fingerprint = fingerprints.get(path) ?? "";
+      let check = { reason: "unverified-source" };
+      if (/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(fingerprint)) {
+        try {
+          const source = await readSource(path);
+          const bytes = Buffer.from(source, "utf8");
+          const hashType = fingerprint.length === 40 ? "sha1" : "sha256";
+          const gitHash = createHash(hashType).update(`blob ${bytes.length}\0`).update(bytes).digest("hex");
+          const rawHash = createHash("sha256").update(bytes).digest("hex");
+          if (fingerprint === gitHash || fingerprint === rawHash) {
+            const lines = source.split(/\r\n|\n|\r/);
+            if (lines.at(-1) === "") lines.pop();
+            check = { lines: lines.length };
+          } else {
+            check = { reason: "stale-source" };
+          }
+        } catch {
+          check = { reason: "source-unavailable" };
+        }
+      }
+      checked.set(path, check);
+    }
+    const check = checked.get(path);
+    citation.valid = citation.line >= 1 && citation.line <= check?.lines;
+    citation.reason = citation.valid ? null : (check?.reason ?? (check ? "line-out-of-range" : "unverified-source"));
+  }
+  return gradeExplanation(task, submission, repository, citations);
+}
+
 /**
  * Build a grading task from a real recorded run.
  *
@@ -205,7 +245,7 @@ export function publicExplanationTask(task) {
  * Every verdict carries the trace evidence that decided it, so a learner can
  * check the grading rather than being asked to trust it.
  */
-export function gradeExplanation(task, submission, repository) {
+export function gradeExplanation(task, submission, repository, citations = checkCitations(submission, repository)) {
   const text = String(submission ?? "");
   const words = text.trim() ? text.trim().split(/\s+/).length : 0;
   const lengthFactor = Math.min(1, words / FULL_CREDIT_WORDS);
@@ -240,7 +280,6 @@ export function gradeExplanation(task, submission, repository) {
   const statesReturn = Boolean(bareReturn) && bareReturn.length > 0
     && new RegExp(`(?:^|[^A-Za-z0-9_])${bareReturn.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?:[^A-Za-z0-9_]|$)`).test(text);
   const claimsError = claimsFailure(text);
-  const citations = checkCitations(text, repository);
 
   const coverage = observedNames.length ? namedObserved.length / observedNames.length : 0;
   const contradictions = [];
@@ -318,7 +357,7 @@ export function gradeExplanation(task, submission, repository) {
     {
       id: "cites-source",
       passed: citations.some((citation) => citation.valid),
-      evidence: citations.length ? citations.map((citation) => `${citation.path}:${citation.line}${citation.valid ? "" : " (unknown)"}`).join(", ") : "no citation",
+      evidence: citations.length ? citations.map((citation) => `${citation.path}:${citation.line}${citation.valid ? "" : ` (${citation.reason})`}`).join(", ") : "no citation",
       detail: citations.length ? `${citations.filter((citation) => citation.valid).length}/${citations.length} citations resolve in this repository.` : "No `path:line` citation was given.",
       credit: citations.length ? citations.filter((citation) => citation.valid).length / citations.length : 0,
     },
