@@ -1,3 +1,4 @@
+import { pathAccommodation } from "./accessibility-learning-experiments.mjs";
 import { appendEvent } from "./activity-log.mjs";
 
 /**
@@ -23,20 +24,26 @@ const BASE_WINDOWS = {
 };
 const DIFFICULTY_SCALE = { easy: 0.75, medium: 1, hard: 1.5 };
 
-export function struggleWindow(experience, difficulty) {
+export function struggleWindow(experience, difficulty, accessibilityPath) {
   const base = BASE_WINDOWS[experience];
   const scale = DIFFICULTY_SCALE[difficulty];
   if (!base || scale === undefined) return null;
-  return { minMinutes: Math.round(base.min * scale * 10) / 10, maxMinutes: Math.round(base.max * scale * 10) / 10 };
+  // Extra time extends the help deadline while preserving the independent-attempt check.
+  const accommodation = accessibilityPath === undefined ? { ok: true, extraTimeMultiplier: 1 } : pathAccommodation(accessibilityPath);
+  if (!accommodation.ok) return null;
+  return {
+    minMinutes: Math.round(base.min * scale * 10) / 10,
+    maxMinutes: Math.round(base.max * scale * accommodation.extraTimeMultiplier * 10) / 10,
+  };
 }
 
 /**
  * `answerBearing` is true for a hint that reveals the answer or a patch; a
  * nudge that only points at where to look is allowed at any time.
  */
-export function evaluateHelpTiming({ experience, difficulty, independentMinutes, helpOffered, answerBearing = false }) {
-  const window = struggleWindow(experience, difficulty);
-  if (!window) return { version: PRODUCTIVE_STRUGGLE_VERSION, verdict: "invalid-policy-input", window: null, reason: `unknown experience '${experience}' or difficulty '${difficulty}'` };
+export function evaluateHelpTiming({ experience, difficulty, independentMinutes, helpOffered, answerBearing = false, accessibilityPath }) {
+  const window = struggleWindow(experience, difficulty, accessibilityPath);
+  if (!window) return { version: PRODUCTIVE_STRUGGLE_VERSION, verdict: "invalid-policy-input", window: null, reason: "unknown experience, difficulty, or accessibility path" };
   const minutes = Number(independentMinutes);
   if (!Number.isFinite(minutes) || minutes < 0) return { version: PRODUCTIVE_STRUGGLE_VERSION, verdict: "invalid-policy-input", window, reason: "independentMinutes must be a non-negative number" };
   if (helpOffered && answerBearing && minutes < window.minMinutes) {
@@ -49,8 +56,8 @@ export function evaluateHelpTiming({ experience, difficulty, independentMinutes,
 }
 
 /** Next action for a live session, so a caller can act on the windows rather than only audit them. */
-export function nextStruggleAction({ experience, difficulty, independentMinutes }) {
-  const window = struggleWindow(experience, difficulty);
+export function nextStruggleAction({ experience, difficulty, independentMinutes, accessibilityPath }) {
+  const window = struggleWindow(experience, difficulty, accessibilityPath);
   if (!window) return { action: "invalid-policy-input" };
   if (independentMinutes < window.minMinutes) return { action: "withhold-answer", remainingMinutes: Math.round((window.minMinutes - independentMinutes) * 10) / 10 };
   if (independentMinutes > window.maxMinutes) return { action: "offer-help-now", remainingMinutes: 0 };
