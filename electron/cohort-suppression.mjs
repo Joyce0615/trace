@@ -78,3 +78,48 @@ export function recordCohortSuppression(directory, repositoryId, result) {
     suppressed: result.suppressedCount,
   });
 }
+
+/** Gate one combined release. Earlier rows take precedence when a join would
+ * expose a group below the floor. Membership stays internal to the gate.
+ */
+export function suppressCohortJoins(rows, { minimumCohortSize = MIN_COHORT_SIZE } = {}) {
+  if (!Number.isSafeInteger(minimumCohortSize) || minimumCohortSize < 2) {
+    throw new RangeError("minimumCohortSize must be an integer of at least two");
+  }
+  const shown = [];
+  const suppressed = [];
+  let groups = [];
+
+  for (const row of rows ?? []) {
+    const ids = row?.memberIds;
+    if (!Array.isArray(ids) || ids.some((id) => !(typeof id === "string" && id.length) && !Number.isSafeInteger(id))) {
+      suppressed.push({ id: row?.id, reason: "missing-membership" });
+      continue;
+    }
+    const remaining = new Set(ids);
+    const contributors = remaining.size;
+    if (suppressSmallCohortCell({ contributors }, { minimumCohortSize }).suppressed) {
+      suppressed.push({ id: row.id, reason: "small-cohort" });
+      continue;
+    }
+
+    // Each group contains exactly the people with the same pattern of
+    // membership across every row released so far.
+    const split = [];
+    for (const group of groups) {
+      const inside = [];
+      const outside = [];
+      for (const member of group) (remaining.delete(member) ? inside : outside).push(member);
+      split.push(inside, outside);
+    }
+    split.push([...remaining]);
+    const nextGroups = split.filter((group) => group.length > 0);
+    if (nextGroups.some((group) => group.length < minimumCohortSize)) {
+      suppressed.push({ id: row.id, reason: "small-join" });
+      continue;
+    }
+    groups = nextGroups;
+    shown.push({ id: row.id, contributors, value: row.value });
+  }
+  return { shown, suppressed };
+}
