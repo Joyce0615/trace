@@ -1,5 +1,6 @@
 import { GRADED_KINDS, MIN_SAMPLE, rate } from "./analytics.mjs";
 import { isNamedFunction } from "./explanation-grader.mjs";
+import { MIN_COHORT_SIZE } from "./private-cohort-analytics.mjs";
 import { appendEvent } from "./activity-log.mjs";
 
 /**
@@ -82,6 +83,14 @@ export function recordRecallProbe(directory, repositoryId, task, grade, elapsedH
   });
 }
 
+function isImmediateAttempt(event) {
+  return GRADED_KINDS.has(event.kind) && event.kind !== "review" && event.kind !== "delayed-transfer" && typeof event.correct === "boolean";
+}
+
+function isRecallProbe(event) {
+  return event.kind === UNAIDED_RECALL_KIND && typeof event.correct === "boolean";
+}
+
 /**
  * Immediate versus delayed, reported separately. Only probes that were really
  * unaided and at least `delayHours` old count as delayed; an early or aided
@@ -89,8 +98,8 @@ export function recordRecallProbe(directory, repositoryId, task, grade, elapsedH
  */
 export function immediateVersusDelayed(events, { delayHours = RECALL_DELAY_HOURS, minimum = MIN_SAMPLE } = {}) {
   const all = events ?? [];
-  const immediate = all.filter((event) => GRADED_KINDS.has(event.kind) && event.kind !== "review" && event.kind !== "delayed-transfer" && typeof event.correct === "boolean");
-  const probes = all.filter((event) => event.kind === UNAIDED_RECALL_KIND && typeof event.correct === "boolean");
+  const immediate = all.filter(isImmediateAttempt);
+  const probes = all.filter(isRecallProbe);
   const delayed = probes.filter((event) => event.unaided === true && Number(event.elapsedHours) >= delayHours);
   const excluded = probes.length - delayed.length;
   const immediateRate = rate(immediate.filter((event) => event.correct).length, immediate.length, minimum);
@@ -120,4 +129,42 @@ export function dueRetentionChecks(checks, now, completedIds = []) {
   const time = Date.parse(now);
   const done = new Set(completedIds);
   return checks.filter((check) => !done.has(check.id) && Date.parse(check.dueAt) <= time);
+}
+
+/** Local descriptive report. Each declared cohort has both phases, even
+ * when empty. Observations are supplied in chronological order, one eligible
+ * response per participant per phase.
+ */
+export function retentionByCohort(observations, expectedCohorts, {
+  minimum = MIN_COHORT_SIZE, maxSampleRatio = 1.5,
+} = {}) {
+  if (!Number.isSafeInteger(minimum) || minimum < 2 || !Number.isFinite(maxSampleRatio) || maxSampleRatio < 1) {
+    throw new RangeError("invalid cohort reporting thresholds");
+  }
+  const cohorts = new Map([...new Set(expectedCohorts)].map((id) => [
+    id, { immediate: new Map(), delayed: new Map() },
+  ]));
+  for (const observation of observations ?? []) {
+    const cohort = cohorts.get(observation?.cohortId);
+    if (!cohort || typeof observation.participantId !== "string" || !observation.participantId) continue;
+    let phase;
+    if (isImmediateAttempt(observation)) phase = "immediate";
+    else if (isRecallProbe(observation) && observation.unaided === true &&
+        Number.isFinite(observation.elapsedHours) && observation.elapsedHours >= RECALL_DELAY_HOURS) phase = "delayed";
+    if (phase && !cohort[phase].has(observation.participantId)) {
+      cohort[phase].set(observation.participantId, observation.correct);
+    }
+  }
+
+  const cells = [...cohorts].flatMap(([cohortId, phases]) => Object.entries(phases).map(([phase, responses]) => {
+    const status = responses.size === 0 ? "missing" : responses.size < minimum ? "insufficient" : "available";
+    const evidence = status === "available"
+      ? rate([...responses.values()].filter(Boolean).length, responses.size, minimum)
+      : null;
+    return { cohortId, phase, status, evidence };
+  }));
+  if (!cells.length || cells.some((cell) => !cell.evidence)) return { status: "incomplete", cells };
+  const counts = cells.map((cell) => cell.evidence.samples);
+  const status = Math.max(...counts) / Math.min(...counts) > maxSampleRatio ? "imbalanced" : "balanced";
+  return { status, cells };
 }
