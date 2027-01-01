@@ -73,3 +73,16 @@ export function invalidateAfterWithdrawal(artifacts, sourceId) {
 export function recordWithdrawal(directory, repositoryId, result) {
   return appendEvent(directory, repositoryId, { kind: "consent-withdrawal", sourceId: result.sourceId, invalidated: result.invalidated.length });
 }
+
+/** Route classified records at a sink boundary. The caller supplies trusted
+ * profile metadata and a handler for each actual destination.
+ */
+export async function routeProfileRecord(profileKind, destination, record, handlers) {
+  const profile = defaultsForProfile(profileKind);
+  if (!profile.valid) return { allowed: false, reason: "unknown-profile" };
+  if (!["local", "network", "export"].includes(destination)) return { allowed: false, reason: "unknown-destination" };
+  if (profile.vulnerable && destination !== "local") return { allowed: false, reason: "local-only" };
+  const write = handlers?.[destination];
+  if (typeof write !== "function") return { allowed: false, reason: "no-handler" };
+  return { allowed: true, result: await write(minimizeRecord(record, profileKind)) };
+}
